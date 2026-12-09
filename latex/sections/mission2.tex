@@ -1,0 +1,822 @@
+% ==================================================================
+% Mission 2 -- Conception de l'architecture
+% Source : drafts/Mission 2 - Brouillon.md
+%
+% Questions encore ouvertes (à trancher avant le rendu) :
+%   - plage IP du réseau de l'école (chevauchement avec 10.50.0.0/16 ?)
+% Tranché : DHCP des postes sur pfSense (bail fixe pour CLIENT01) ;
+% Wazuh 4.14 tourne sur Debian 13 (option -i de l'assistant).
+% ==================================================================
+\section{Mission 2 -- Conception de l'architecture}
+
+
+% ------------------------------------------------------------------
+\subsection{Hypothèses de départ}
+% ------------------------------------------------------------------
+\begin{itemize}[nosep]
+  \item \textbf{Réseau scolaire} : WAN non fiable. pfSense y obtient une
+        adresse en \textbf{DHCP}.
+  \item \textbf{Adressage et nom de domaine} : \texttt{10.50.0.0/16} et
+        \texttt{vinoveritas.local}.
+  \item \textbf{Machines} :
+        \begin{itemize}[nosep]
+          \item imposées par le sujet :
+                \begin{itemize}[nosep]
+                  \item pfSense : pare-feu et routeur ;
+                  \item Open vSwitch (VM Debian 13) : commutateur virtuel ;
+                  \item DC01 : contrôleur de domaine ;
+                  \item FS01 : serveur de fichiers ;
+                  \item CLIENT01 : poste client Windows ;
+                \end{itemize}
+          \item ajoutées pour traiter les risques de la mission~1 :
+                \begin{itemize}[nosep]
+                  \item ADMIN01 : poste d'administration ;
+                  \item BACKUP01 : serveur de sauvegarde ;
+                  \item SIEM01 : collecte et analyse des journaux.
+                \end{itemize}
+        \end{itemize}
+  \item \textbf{Hors périmètre} : l'accès à distance des commerciaux
+        itinérants (VPN). Aucune entrée depuis l'extérieur n'est donc
+        ouverte (évolution prévue en section~\ref{sec:m2-limites}).
+\end{itemize}
+
+
+% ------------------------------------------------------------------
+\subsection{Zones de confiance et segmentation}
+% ------------------------------------------------------------------
+% Colonnes : Zone | VLAN | Réseau | Contenu | Confiance | Justification
+{
+\renewcommand{\arraystretch}{1.3}
+\setlength{\tabcolsep}{4pt}
+\small
+\begin{xltabular}{\textwidth}{l c l P{2.6cm} l L}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Zone} & \textbf{VLAN} & \textbf{Réseau} & \textbf{Contenu}
+    & \textbf{Confiance} & \textbf{Pourquoi une zone à part} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  WAN        & --- & DHCP école
+             & Réseau scolaire, Internet
+             & \textbf{Nulle}
+             & Réseau externe imposé, non maîtrisé \\
+  \sep
+  POSTES     & 30  & \texttt{10.50.30.0/24}
+             & CLIENT01 (postes des bureaux et du chai)
+             & \textbf{Faible}
+             & Point d'entrée le plus probable (phishing, R1, R3) : considéré
+               comme potentiellement compromis \\
+  \sep
+  SERVEURS   & 20  & \texttt{10.50.20.0/24}
+             & DC01, FS01, SIEM01 (Debian)
+             & \textbf{Élevée}
+             & Contient l'annuaire et les données sensibles ; accès limités
+               aux flux nécessaires \\
+  \sep
+  ADMIN      & 10  & \texttt{10.50.10.0/24}
+             & ADMIN01 (Debian), interfaces de gestion (OVS)
+             & \textbf{Très élevée}
+             & Seule zone autorisée à administrer (RDP, WinRM, interface
+               pfSense), ce qui protège contre R2 et R5 \\
+  \sep
+  SAUVEGARDE & 40  & \texttt{10.50.40.0/24}
+             & BACKUP01 (Debian)
+             & \textbf{Isolée}
+             & Les sauvegardes ne doivent pas être joignables depuis la
+               production (R6, ransomware) \\
+\end{xltabular}
+}
+
+Principe : \textbf{par défaut, tout est interdit} entre zones. Seuls les
+flux de la matrice (section~\ref{sec:m2-flux}) sont ouverts.
+
+
+% ------------------------------------------------------------------
+\subsection{Schéma logique}
+% ------------------------------------------------------------------
+\begin{figure}[ht]
+\centering
+% Placement en coordonnées fixes (en cm) :
+%   - colonne centrale x = 0 : réseau externe, pfSense, Open vSwitch ;
+%   - une zone par colonne, centrée en x = -6, -2, 2, 6, de 3,7 cm de large ;
+%   - le bus d'OVS (y = -5.3) passe au-dessus des cadres des zones (y = -6).
+\begin{tikzpicture}[
+    font=\small,
+    equipement/.style={draw, rounded corners=2pt, align=center,
+                       minimum width=5cm, minimum height=1cm},
+    machine/.style={draw, rounded corners=2pt, fill=white, align=center,
+                    text width=3cm, minimum height=1cm},
+    titrezone/.style={font=\footnotesize, align=center, anchor=north},
+    zone/.style={draw, dashed, rounded corners=4pt},
+    lien/.style={thick},
+  ]
+
+  % --- Réseau externe, pare-feu et commutateur ---------------------
+  \node[equipement, fill=gray!15]   (net) at (0,  0)
+    {Réseau scolaire / Internet\\\footnotesize (non fiable)};
+  \node[equipement, fill=orange!20] (pf)  at (0, -2)
+    {\textbf{pfSense}\\\footnotesize pare-feu / routeur};
+  \node[equipement, fill=blue!10]   (ovs) at (0, -4)
+    {\textbf{Open vSwitch}\\\footnotesize (VM Debian 13)};
+
+  \draw[lien] (net) -- node[right] {\footnotesize WAN (DHCP école)} (pf);
+  \draw[lien, double] (pf) --
+    node[right, align=left] {\footnotesize trunk 802.1Q : VLAN 10, 20, 30, 40\\
+                             \footnotesize passerelle .1 dans chaque VLAN} (ovs);
+
+  % --- Cadres des zones (dessinés en premier, donc en arrière-plan) --
+  \draw[zone, fill=red!6]    (-7.85, -6) rectangle (-4.15, -11.8);
+  \draw[zone, fill=blue!6]   (-3.85, -6) rectangle (-0.15, -11.8);
+  \draw[zone, fill=green!8]  ( 0.15, -6) rectangle ( 3.85, -11.8);
+  \draw[zone, fill=violet!6] ( 4.15, -6) rectangle ( 7.85, -11.8);
+
+  % --- Titres des zones ---------------------------------------------
+  \node[titrezone] at (-6, -6.1)
+    {\textbf{VLAN 10}\\\textbf{ADMIN}\\\texttt{10.50.10.0/24}};
+  \node[titrezone] at (-2, -6.1)
+    {\textbf{VLAN 20}\\\textbf{SERVEURS}\\\texttt{10.50.20.0/24}};
+  \node[titrezone] at ( 2, -6.1)
+    {\textbf{VLAN 30}\\\textbf{POSTES}\\\texttt{10.50.30.0/24}};
+  \node[titrezone] at ( 6, -6.1)
+    {\textbf{VLAN 40}\\\textbf{SAUVEGARDE}\\\texttt{10.50.40.0/24}};
+
+  % --- Machines -----------------------------------------------------
+  \node[machine] at (-6, -8.1) {ADMIN01\\\footnotesize Debian, .10};
+  \node[machine] at (-2, -8.1) {DC01\\\footnotesize AD DS + DNS, .10};
+  \node[machine] at (-2, -9.5) {FS01\\\footnotesize fichiers, .20};
+  \node[machine] at (-2, -10.9) {SIEM01\\\footnotesize Wazuh, Debian, .30};
+  \node[machine] at ( 2, -8.1) {CLIENT01\\\footnotesize DHCP, bail fixe .10};
+  \node[machine] at ( 6, -8.1) {BACKUP01\\\footnotesize Debian, .10};
+
+  % --- Bus OVS vers le haut de chaque zone --------------------------
+  \draw[lien] (ovs.south) -- (0, -5.3);
+  \draw[lien] (-6, -5.3) -- (6, -5.3);
+  \foreach \x in {-6, -2, 2, 6}
+    \draw[lien] (\x, -5.3) -- (\x, -6);
+\end{tikzpicture}
+\caption{Schéma logique de l'infrastructure de Vino Veritas}
+\label{fig:m2-schema}
+\end{figure}
+
+
+% ------------------------------------------------------------------
+\subsection{Interconnexion hyperviseur, Open vSwitch et pfSense}
+% ------------------------------------------------------------------
+Le sujet demande de valider comment Open vSwitch s'intègre à VMware. La
+maquette tourne sur un serveur KVM/libvirt plutôt que sous VMware
+Workstation : le principe est le même, seuls les noms changent. Un réseau
+libvirt isolé (un pont sans adresse, sans DHCP ni sortie) joue le rôle
+d'un « LAN Segment » de VMware, et le réseau \texttt{nat} du serveur celui
+du réseau de l'école.
+
+\begin{itemize}[nosep]
+  \item OVS tourne dans une \textbf{VM Debian 13 dédiée}
+        (\texttt{openvswitch-switch}) ;
+  \item \textbf{un réseau isolé par machine} : chaque VM est reliée à OVS
+        par son propre segment, comme un câble branché sur un port du
+        commutateur. OVS place ce port dans le bon VLAN, donc les VM n'ont
+        rien à configurer ;
+  \item \textbf{dans la VM OVS, chaque carte porte le nom de son segment}
+        (\texttt{seg-dc} pour le réseau \texttt{seg-dc}) : on lit
+        directement dans la configuration d'OVS à quelle machine mène
+        chaque port ;
+  \item \textbf{pfSense est relié à OVS par un seul lien en trunk}, qui
+        transporte les quatre VLAN. pfSense crée une interface par VLAN et
+        sert de passerelle à chacun.
+\end{itemize}
+
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{l l L l l l}
+  \toprule
+  \rowcolor{entete}
+  \textbf{VM} & \textbf{Carte} & \textbf{Réseau libvirt} & \textbf{Port OVS}
+    & \textbf{Mode} & \textbf{VLAN} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  pfSense  & em0 (WAN, e1000)        & \texttt{nat} (réseau école)        & ---                   & ---   & ---            \\
+  \sep
+  pfSense  & em1 (LAN, e1000)        & Segment \texttt{seg-trunk}         & \texttt{seg-trunk}    & Trunk & 10, 20, 30, 40 \\
+  \sep
+  ADMIN01  & virtio                  & Segment \texttt{seg-admin}         & \texttt{seg-admin}    & Accès & 10             \\
+  \sep
+  DC01     & e1000e                  & Segment \texttt{seg-dc}            & \texttt{seg-dc}       & Accès & 20             \\
+  \sep
+  FS01     & e1000e                  & Segment \texttt{seg-fs}            & \texttt{seg-fs}       & Accès & 20             \\
+  \sep
+  CLIENT01 & e1000e                  & Segment \texttt{seg-cli}           & \texttt{seg-cli}      & Accès & 30             \\
+  \sep
+  BACKUP01 & virtio (prévu)          & Segment \texttt{seg-backup}        & \texttt{seg-backup}   & Accès & 40             \\
+  \sep
+  SIEM01   & virtio                  & Segment \texttt{seg-siem}          & \texttt{seg-siem}     & Accès & 20             \\
+  \sep
+  OVS      & interface \texttt{mgmt} & ---                                & interne               & Accès & 10             \\
+\end{xltabular}
+}
+
+
+% ------------------------------------------------------------------
+\subsection{Plan d'adressage IP}
+% ------------------------------------------------------------------
+% Colonnes : Machine | Rôle | VLAN | Adresse IP | Passerelle | DNS
+% Tous les réseaux sont en /24 : le masque n'est pas répété dans le tableau.
+{
+\renewcommand{\arraystretch}{1.3}
+\setlength{\tabcolsep}{4pt}
+\small
+\begin{xltabular}{\textwidth}{l L c P{2.9cm} l P{2.1cm}}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Machine} & \textbf{Rôle} & \textbf{VLAN} & \textbf{Adresse IP}
+    & \textbf{Passerelle} & \textbf{DNS} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  pfSense (WAN)     & Sortie vers l'école              & ---
+                    & DHCP école                       & DHCP école
+                    & DHCP école \\
+  \sep
+  pfSense (VLAN 10) & Passerelle ADMIN                 & 10
+                    & \texttt{10.50.10.1}              & ---
+                    & --- \\
+  \sep
+  pfSense (VLAN 20) & Passerelle SERVEURS              & 20
+                    & \texttt{10.50.20.1}              & ---
+                    & --- \\
+  \sep
+  pfSense (VLAN 30) & Passerelle POSTES et DHCP        & 30
+                    & \texttt{10.50.30.1}              & ---
+                    & --- \\
+  \sep
+  pfSense (VLAN 40) & Passerelle SAUVEGARDE            & 40
+                    & \texttt{10.50.40.1}              & ---
+                    & --- \\
+  \sep
+  OVS (gestion)     & Commutateur virtuel              & 10
+                    & \texttt{10.50.10.2}              & \texttt{10.50.10.1}
+                    & \texttt{10.50.10.1} (pfSense) \\
+  \sep
+  ADMIN01           & Poste d'administration (Debian, hors domaine) & 10
+                    & \texttt{10.50.10.10}             & \texttt{10.50.10.1}
+                    & \texttt{10.50.20.10} \\
+  \sep
+  DC01              & AD DS et DNS                     & 20
+                    & \texttt{10.50.20.10}             & \texttt{10.50.20.1}
+                    & \texttt{127.0.0.1} \\
+  \sep
+  FS01              & Serveur de fichiers              & 20
+                    & \texttt{10.50.20.20}             & \texttt{10.50.20.1}
+                    & \texttt{10.50.20.10} \\
+  \sep
+  SIEM01            & SIEM Wazuh (Debian, hors domaine) & 20
+                    & \texttt{10.50.20.30}             & \texttt{10.50.20.1}
+                    & \texttt{10.50.20.10} \\
+  \sep
+  CLIENT01          & Poste utilisateur                & 30
+                    & DHCP, bail fixe \texttt{10.50.30.10} (plage
+                      \texttt{.100}--\texttt{.199} pour les autres postes)
+                    & \texttt{10.50.30.1}
+                    & \texttt{10.50.20.10} \\
+  \sep
+  BACKUP01          & Sauvegarde (Debian, hors domaine) & 40
+                    & \texttt{10.50.40.10}             & \texttt{10.50.40.1}
+                    & \texttt{10.50.40.1} (pfSense) \\
+\end{xltabular}
+}
+
+Tous les réseaux sont en \texttt{/24} (masque \texttt{255.255.255.0}).
+
+
+
+% ------------------------------------------------------------------
+\subsection{Matrice des flux minimaux}
+\label{sec:m2-flux}
+% ------------------------------------------------------------------
+Seuls les flux ci-dessous sont autorisés ; \textbf{tout le reste est refusé
+et journalisé}.
+
+\textbf{Règles temporaires} : certains flux ne servent qu'à installer ou
+modifier la configuration (F21, F22, et la récupération des scripts sur
+GitHub dans F18). Leur règle pfSense est \textbf{désactivée par défaut}.
+L'administrateur l'active le temps de l'intervention, puis la désactive.
+Hors intervention, ces flux sont donc refusés comme les autres.
+
+\paragraph{Flux autorisés.}
+
+% Colonnes : # | Source | Destination | Service (port) | Justification | Risque
+{
+\renewcommand{\arraystretch}{1.3}
+\setlength{\tabcolsep}{4pt}
+\small
+\begin{longtable}{c P{2cm} P{2.1cm} P{3.6cm} P{4cm} P{1.6cm}}
+  \toprule
+  \rowcolor{entete}
+  \textbf{\#} & \textbf{Source} & \textbf{Destination} & \textbf{Service (port)}
+    & \textbf{Justification} & \textbf{Risque lié} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  F1  & POSTES   & DC01       & DNS (53 TCP/UDP)
+      & Résolution de noms, localisation du DC                  & --- \\
+  \sep
+  F2  & POSTES   & DC01       & Kerberos (88 TCP/UDP), kpasswd (464 TCP/UDP)
+      & Authentification, changement de mot de passe            & R3 \\
+  \sep
+  F3  & POSTES   & DC01       & LDAP (389 TCP/UDP), catalogue global (3268 TCP)
+      & Lecture de l'annuaire                                   & --- \\
+  \sep
+  F4  & POSTES   & DC01       & SMB (445 TCP)
+      & Téléchargement des GPO et scripts (SYSVOL, NETLOGON)    & --- \\
+  \sep
+  F5  & POSTES   & DC01       & RPC (135 TCP et plage dynamique 49152--65535 TCP)
+      & Jonction au domaine, certaines opérations AD            & R2 (plage large, à restreindre) \\
+  \sep
+  F6  & POSTES   & DC01       & NTP (123 UDP)
+      & Heure, nécessaire à Kerberos                            & --- \\
+  \sep
+  F7  & POSTES   & FS01       & SMB (445 TCP)
+      & Accès aux partages                                      & R1, R4 \\
+  \sep
+  F8  & POSTES   & Internet   & HTTP/HTTPS (80, 443 TCP)
+      & Navigation, mises à jour Windows                        & R7 \\
+  \sep
+  F9  & DC01     & pfSense    & DNS (53), NTP (123)
+      & Redirection DNS et heure vers l'extérieur               & --- \\
+  \sep
+  F10 & SERVEURS & Internet   & HTTPS (443 TCP)
+      & Mises à jour Windows et Debian (SIEM01) uniquement, y compris la
+        base de vulnérabilités de Wazuh                         & R7, R15 \\
+  \sep
+  F11 & ADMIN    & SERVEURS   & RDP (3389 TCP), WinRM sur HTTPS (5986 TCP)
+      & Administration à distance depuis Debian : RDP (Remmina) pour les
+        consoles graphiques, PowerShell à distance (pwsh) pour les scripts
+                                                              & R5 \\
+  \sep
+  F12 & ADMIN    & DC01       & DNS (53 TCP/UDP)
+      & Résolution des noms internes ; ADMIN01 étant hors domaine, aucun
+        autre flux AD n'est nécessaire                         & --- \\
+  \sep
+  F13 & ADMIN    & pfSense    & HTTPS (443), SSH (22)
+      & Administration du pare-feu                              & --- \\
+  \sep
+  F14 & ADMIN    & OVS        & SSH (22)
+      & Administration du commutateur                           & --- \\
+  \sep
+  F15 & BACKUP01    & FS01, DC01 & SMB (445 TCP)
+      & Sauvegarde en mode « pull » : BACKUP01 vient chercher les données.
+        DC01 produit chaque nuit une sauvegarde de son état système dans
+        un dossier local, que BACKUP01 récupère               & R6 \\
+  \sep
+  F16 & POSTES   & pfSense    & DHCP (67/68 UDP)
+      & Attribution d'adresse aux postes                        & --- \\
+  \sep
+  F17 & BACKUP01 & Internet   & HTTPS (443 TCP)
+      & Mises à jour Debian uniquement (miroirs officiels)       & --- \\
+  \sep
+  F18 & ADMIN    & Internet   & HTTPS (443 TCP)
+      & Mises à jour Debian d'ADMIN01 et de la VM OVS, et de leur agent
+        Wazuh (\texttt{packages.wazuh.com}) ; récupération des scripts de
+        configuration sur GitHub                                & --- \\
+  \sep
+  F19 & BACKUP01, OVS & pfSense & DNS (53 TCP/UDP)
+      & Résolution des noms (miroirs Debian) sans dépendre du domaine & R6 \\
+  \sep
+  F20 & pfSense  & Internet   & HTTPS (443), DNS (53), NTP (123)
+      & Mises à jour de pfSense ; résolution DNS et heure pour le réseau
+        interne (suite de F9 et F19)                           & R15 \\
+  \sep
+  F21 & ADMIN    & POSTES     & WinRM sur HTTPS (5986 TCP)
+      & \textbf{Règle temporaire} : configuration des postes par scripts
+        depuis ADMIN01 (jonction au domaine, retrait des droits admin) ; le
+        sens inverse reste refusé (X4)                         & R2, R5 \\
+  \sep
+  F22 & ADMIN01  & BACKUP01   & SSH (22 TCP)
+      & \textbf{Règle temporaire} : configuration de BACKUP01 par scripts
+        depuis ADMIN01. Seule exception à X7, limitée à ADMIN01 et à la
+        durée de l'intervention                                & R6 \\
+  \sep
+  F23 & POSTES   & SIEM01     & Agent Wazuh (1514 TCP, 1515 TCP)
+      & Envoi des journaux des postes (connexions, accès aux fichiers) ;
+        1515 sert seulement à l'enregistrement de l'agent. DC01 et FS01
+        sont dans le même VLAN que SIEM01 : leurs journaux ne passent pas
+        par pfSense                                            & R7, R12 \\
+  \sep
+  F24 & BACKUP01 & SIEM01     & Agent Wazuh (1514 TCP, 1515 TCP)
+      & Envoi des journaux de BACKUP01 ; c'est BACKUP01 qui initie la
+        connexion, X7 reste respecté                           & R6 \\
+  \sep
+  F25 & ADMIN    & SIEM01     & HTTPS (443 TCP), SSH (22 TCP), agent Wazuh
+                                (1514, 1515 TCP)
+      & Console Wazuh et administration de SIEM01 depuis ADMIN01 ; envoi
+        des journaux d'ADMIN01 et de la VM OVS                 & R5, R7, R12 \\
+  \sep
+  F26 & pfSense  & SIEM01     & Syslog (514 UDP)
+      & Envoi des journaux du pare-feu (flux refusés, changements de
+        configuration)                                         & R7 \\
+\end{longtable}
+}
+
+\paragraph{Flux explicitement refusés.}
+
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{c l l l L}
+  \toprule
+  \rowcolor{entete}
+  \textbf{\#} & \textbf{Source} & \textbf{Destination} & \textbf{Service}
+    & \textbf{Pourquoi c'est interdit} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  X1 & WAN        & Toute zone interne & Tout
+     & Aucune machine interne exposée (contrainte du sujet) \\
+  \sep
+  X2 & WAN        & pfSense            & HTTPS, SSH
+     & Administration du pare-feu uniquement depuis ADMIN \\
+  \sep
+  X3 & POSTES     & SERVEURS           & RDP, WinRM
+     & Empêche l'administration et le rebond depuis un poste (R2) \\
+  \sep
+  X4 & POSTES     & ADMIN              & Tout
+     & La zone de faible confiance ne joint pas la zone d'administration \\
+  \sep
+  X5 & POSTES     & Internet           & DNS (53)
+     & DNS uniquement via DC01 (anti-contournement, anti-exfiltration) \\
+  \sep
+  X6 & SERVEURS   & Internet           & Tout sauf 443
+     & Un serveur ne navigue pas (R7) \\
+  \sep
+  X7 & Toute zone & SAUVEGARDE         & Tout
+     & Seul BACKUP01 initie les connexions ; un ransomware ne peut pas
+       l'atteindre (R6). Exception : F22, règle temporaire depuis
+       ADMIN01 \\
+  \sep
+  X8 & SERVEURS   & POSTES             & Tout
+     & Un serveur n'a pas à initier de connexion vers un poste \\
+\end{xltabular}
+}
+
+\paragraph{Vue d'ensemble zone par zone.}
+Lecture : ligne = source (« de »), colonne = destination (« vers »).
+
+% Matrice source (lignes) x destination (colonnes)
+{
+\renewcommand{\arraystretch}{1.5}
+\setlength{\tabcolsep}{4pt}
+\footnotesize
+\begin{xltabular}{\textwidth}{l C C C C C}
+  \toprule
+  \rowcolor{entete}
+  \textbf{De \textbackslash{} vers} & \textbf{WAN / Internet}
+    & \textbf{POSTES} & \textbf{SERVEURS} & \textbf{ADMIN}
+    % \hspace{0pt} autorise la coupure « SAUVE-GARDE » dans une colonne étroite
+    & \textbf{\hspace{0pt}SAUVE\-GARDE} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  \textbf{WAN}        & ---
+                      & \refuse & \refuse & \refuse & \refuse \\
+  \sep
+  \textbf{POSTES}     & \autorise{Web (80/443)}
+                      & (même VLAN)
+                      & \autorise{AD et SMB, agent SIEM}
+                      & \refuse & \refuse \\
+  \sep
+  \textbf{SERVEURS}   & \autorise{443 (mises à jour)}
+                      & \refuse
+                      & (même VLAN)
+                      & \refuse & \refuse \\
+  \sep
+  \textbf{ADMIN}      & \limite{443 (mises à jour, GitHub temporaire)}
+                      & \limite{WinRM HTTPS (temporaire)}
+                      & \autorise{DNS, RDP, WinRM HTTPS ; SSH, HTTPS, agent
+                        (SIEM01)}
+                      & (même VLAN)
+                      & \limite{SSH (temporaire)} \\
+  \sep
+  \textbf{SAUVEGARDE} & \limite{443 (miroirs Debian)}
+                      & \refuse
+                      & \autorise{SMB (pull), agent SIEM}
+                      & \refuse
+                      & --- \\
+\end{xltabular}
+}
+
+
+\paragraph{Cartographie des flux.}
+Les mêmes flux sous forme de schéma. En vert : flux ouverts en
+permanence ; en orange pointillé : règles temporaires (F21, F22) ; en
+rouge : flux refusés.
+
+% Disposition commune aux deux schémas (coordonnées en cm) :
+%   - quatre zones en colonnes, centrées en x = -6.3, -2.1, 2.1, 6.3,
+%     de 2,8 cm de large, entre y = 0 et y = -4.4 ;
+%   - pfSense et Internet au-dessus, au centre ;
+%   - flux entre zones voisines : flèches horizontales entre les cadres ;
+%   - flux entre zones éloignées : chemins sous les cadres.
+\begin{figure}[tbp]
+\centering
+% Réduit à la largeur du texte (le schéma fait environ 17 cm)
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    font=\small,
+    equipement/.style={draw, rounded corners=2pt, align=center,
+                       minimum width=4.2cm, minimum height=0.8cm},
+    machine/.style={draw, rounded corners=2pt, fill=white, align=center,
+                    text width=2cm, minimum height=0.7cm},
+    titrezone/.style={font=\scriptsize\bfseries, align=center,
+                      anchor=north},
+    zone/.style={draw, dashed, rounded corners=4pt},
+    etiq/.style={font=\scriptsize, align=center, fill=white, inner sep=1pt},
+    ouvert/.style={-latex, thick, green!50!black},
+    temporaire/.style={-latex, thick, dashed, orange!90!black},
+  ]
+  % --- Internet et pfSense ------------------------------------------
+  \node[equipement, fill=gray!15]   (net) at (0, 4.6) {Internet / réseau école};
+  \node[equipement, fill=orange!20] (pf)  at (0, 2.8) {\textbf{pfSense}};
+  \draw[ouvert] (pf) -- node[right, etiq] {F20 (443, DNS, NTP)} (net);
+
+  % --- Zones ----------------------------------------------------------
+  \draw[zone, fill=red!6]    (-7.7, 0) rectangle (-4.9, -4.4);
+  \draw[zone, fill=blue!6]   (-3.5, 0) rectangle (-0.7, -4.4);
+  \draw[zone, fill=green!8]  ( 0.7, 0) rectangle ( 3.5, -4.4);
+  \draw[zone, fill=violet!6] ( 4.9, 0) rectangle ( 7.7, -4.4);
+  \node[titrezone] at (-6.3, -0.1) {VLAN 10\\ADMIN};
+  \node[titrezone] at (-2.1, -0.1) {VLAN 20\\SERVEURS};
+  \node[titrezone] at ( 2.1, -0.1) {VLAN 30\\POSTES};
+  \node[titrezone] at ( 6.3, -0.1) {VLAN 40\\SAUVEGARDE};
+
+  \node[machine] (adm)  at (-6.3, -1.5) {ADMIN01};
+  \node[machine] (ovs)  at (-6.3, -3.6) {OVS};
+  \node[machine]        at (-2.1, -1.5) {DC01};
+  \node[machine]        at (-2.1, -2.6) {FS01};
+  \node[machine]        at (-2.1, -3.7) {SIEM01};
+  \node[machine]        at ( 2.1, -1.5) {CLIENT01};
+  \node[machine]        at ( 6.3, -1.5) {BACKUP01};
+
+  % --- Flux vers pfSense et Internet (bus au-dessus des zones) -------
+  % F9, F10 et F26 partagent la ligne des SERVEURS (double flèche).
+  \draw[thick, green!50!black] (-7.2, 1.5) -- (5.4, 1.5);
+  \draw[ouvert] (0, 1.5) -- (pf.south);
+  \draw[ouvert] (-7.2, 0) -- node[right, etiq] {F13, F19 : pfSense\\F18 : Internet} (-7.2, 1.5);
+  \draw[ouvert, latex-latex] (-3.0, 0) -- node[right, etiq]
+    {F9 : pfSense\\F10 : Internet\\F26 : syslog vers SIEM01} (-3.0, 1.5);
+  \draw[ouvert] ( 1.2, 0) -- node[right, etiq] {F16 : pfSense\\F8 : Internet} ( 1.2, 1.5);
+  \draw[ouvert] ( 5.4, 0) -- node[right, etiq] {F19 : pfSense\\F17 : Internet} ( 5.4, 1.5);
+
+  % --- Flux entre zones voisines et dans une zone -------------------
+  \draw[ouvert] (adm) -- node[right, etiq] {F14} (ovs);
+  \draw[ouvert] (-4.9, -2.2) -- node[above, etiq] {F11, F12\\F25} (-3.5, -2.2);
+  \draw[ouvert] ( 0.7, -2.2) -- node[above, etiq] {F1--F7\\F23} (-0.7, -2.2);
+
+  % --- Flux entre zones éloignées (sous les cadres) -----------------
+  \draw[ouvert] (6.0, -4.4) -- (6.0, -5.0) -- node[above, etiq, pos=0.25] {F15, F24}
+                (-1.6, -5.0) -- (-1.6, -4.4);
+  \draw[temporaire] (-6.0, -4.4) -- (-6.0, -5.6) -- node[below, etiq] {F21 (temporaire)}
+                    (1.6, -5.6) -- (1.6, -4.4);
+  \draw[temporaire] (-6.9, -4.4) -- (-6.9, -6.3) -- node[below, etiq] {F22 (temporaire)}
+                    (6.9, -6.3) -- (6.9, -4.4);
+\end{tikzpicture}%
+}
+\caption{Flux ouverts entre les zones (vert : permanents ; orange : temporaires)}
+\label{fig:m2-flux-ouverts}
+\end{figure}
+
+\begin{figure}[tbp]
+\centering
+% Réduit à la largeur du texte (le schéma fait environ 17 cm)
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    font=\small,
+    equipement/.style={draw, rounded corners=2pt, align=center,
+                       minimum width=4.2cm, minimum height=0.8cm},
+    machine/.style={draw, rounded corners=2pt, fill=white, align=center,
+                    text width=2cm, minimum height=0.7cm},
+    titrezone/.style={font=\scriptsize\bfseries, align=center,
+                      anchor=north},
+    zone/.style={draw, dashed, rounded corners=4pt},
+    etiq/.style={font=\scriptsize, align=center, fill=white, inner sep=1pt},
+    refuse/.style={-latex, thick, red!75!black},
+    croix/.style={text=red!75!black, font=\Large\bfseries},
+  ]
+  % --- Internet et pfSense ------------------------------------------
+  \node[equipement, fill=gray!15]   (net) at (0, 4.6) {Internet / réseau école};
+  \node[equipement, fill=orange!20] (pf)  at (0, 2.8) {\textbf{pfSense}};
+  \draw[refuse] (net) -- node[right, etiq, xshift=8pt]
+    {X1, X2 : aucune entrée,\\pas d'administration du pare-feu} (pf);
+  \node[croix] at (0, 3.55) {$\times$};
+
+  % --- Zones ----------------------------------------------------------
+  \draw[zone, fill=red!6]    (-7.7, 0) rectangle (-4.9, -4.4);
+  \draw[zone, fill=blue!6]   (-3.5, 0) rectangle (-0.7, -4.4);
+  \draw[zone, fill=green!8]  ( 0.7, 0) rectangle ( 3.5, -4.4);
+  \draw[zone, fill=violet!6] ( 4.9, 0) rectangle ( 7.7, -4.4);
+  \node[titrezone] at (-6.3, -0.1) {VLAN 10\\ADMIN};
+  \node[titrezone] at (-2.1, -0.1) {VLAN 20\\SERVEURS};
+  \node[titrezone] at ( 2.1, -0.1) {VLAN 30\\POSTES};
+  \node[titrezone] at ( 6.3, -0.1) {VLAN 40\\SAUVEGARDE};
+
+  \node[machine] at (-6.3, -1.5) {ADMIN01};
+  \node[machine] at (-2.1, -1.5) {DC01};
+  \node[machine] at (-2.1, -2.6) {FS01};
+  \node[machine] at (-2.1, -3.7) {SIEM01};
+  \node[machine] at ( 2.1, -1.5) {CLIENT01};
+  \node[machine] at ( 6.3, -1.5) {BACKUP01};
+
+  % --- Sorties vers Internet bloquées par pfSense --------------------
+  \draw[refuse] (-3.0, 0) -- node[right, etiq] {X6 : tout sauf 443} (-3.0, 1.5);
+  \node[croix] at (-3.0, 1.7) {$\times$};
+  \draw[refuse] ( 1.2, 0) -- node[right, etiq] {X5 : DNS externe} ( 1.2, 1.5);
+  \node[croix] at ( 1.2, 1.7) {$\times$};
+
+  % --- Flux entre zones voisines ------------------------------------
+  \draw[refuse] ( 0.7, -1.9) -- node[above, etiq] {X3 : RDP,\\WinRM} (-0.7, -1.9);
+  \node[croix] at (-0.7, -1.9) {$\times$};
+  \draw[refuse] (-0.7, -3.1) -- node[below, etiq] {X8 : tout} ( 0.7, -3.1);
+  \node[croix] at ( 0.7, -3.1) {$\times$};
+  \draw[refuse] ( 3.5, -2.2) -- node[above, etiq] {X7 : tout} ( 4.9, -2.2);
+  \node[croix] at ( 4.9, -2.2) {$\times$};
+
+  % --- Flux entre zones éloignées (sous les cadres) -----------------
+  \draw[refuse] (1.6, -4.4) -- (1.6, -5.0) -- node[above, etiq, pos=0.7] {X4 : tout}
+                (-6.0, -5.0) -- (-6.0, -4.4);
+  \node[croix] at (-6.0, -4.4) {$\times$};
+  \draw[refuse] (-1.6, -4.4) -- (-1.6, -5.8) -- node[below, etiq] {X7 : tout}
+                (6.0, -5.8) -- (6.0, -4.4);
+  \node[croix] at (6.0, -4.4) {$\times$};
+\end{tikzpicture}%
+}
+\caption{Flux explicitement refusés (X1 à X8)}
+\label{fig:m2-flux-refuses}
+\end{figure}
+
+
+% ------------------------------------------------------------------
+\subsection{Justification de la segmentation (lien avec la mission~1)}
+% ------------------------------------------------------------------
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{P{3.8cm} P{2.2cm} L}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Choix} & \textbf{Risques traités} & \textbf{Explication} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  Postes séparés des serveurs
+    & R1, R2
+    & Un poste compromis ne voit des serveurs que les ports AD et SMB \\
+  \sep
+  Zone ADMIN dédiée
+    & R2, R5
+    & Les outils d'administration ne sont accessibles que depuis une zone
+      de confiance ; un vol d'identifiants sur un poste ne suffit pas à
+      administrer ;
+      ADMIN01 est un poste Debian hors domaine \\
+  \sep
+  Zone SAUVEGARDE isolée, en « pull »
+    & R6
+    & Remplace le disque USB branché en permanence. BACKUP01
+      est sous Debian et hors domaine : un ransomware Windows ne s'y
+      exécute pas et les identifiants AD n'y donnent pas accès. Les sauvegardes
+      sont invisibles depuis la production ; même avec des droits admin du
+      domaine, un ransomware ne les atteint pas \\
+  \sep
+  DNS imposé via DC01
+    & R7
+    & Empêche l'exfiltration par requêtes DNS vers l'extérieur et force la
+      journalisation \\
+  \sep
+  Sorties Internet restreintes par zone
+    & R7
+    & Les serveurs sortent uniquement pour les mises à jour \\
+  \sep
+  Aucune redirection de port depuis le WAN
+    & Contrainte du sujet, R2, R15
+    & Rien n'est exposé au réseau externe \\
+  \sep
+  Refus par défaut et journalisation
+    & R7
+    & Tout flux non prévu est bloqué et visible dans les journaux \\
+  \sep
+  SIEM01 dans la zone SERVEURS, console réservée à ADMIN
+    & R7, R12
+    & Toutes les zones peuvent lui envoyer leurs journaux, mais seulement
+      sur les ports de l'agent ; seul ADMIN01 accède à la console. Les
+      journaux sont copiés hors des machines surveillées, donc un attaquant
+      qui efface les journaux d'un serveur ne touche pas à la copie \\
+\end{xltabular}
+}
+
+
+% ------------------------------------------------------------------
+\subsection{Limites, risques résiduels et évolutions}
+\label{sec:m2-limites}
+% ------------------------------------------------------------------
+La segmentation ne règle pas tout. Ce tableau liste les limites connues
+de l'architecture et ce qui les compense.
+
+{
+\renewcommand{\arraystretch}{1.3}
+\setlength{\tabcolsep}{4pt}
+\small
+\begin{longtable}{P{4.2cm} P{4.8cm} P{6.1cm}}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Limite} & \textbf{Conséquence} & \textbf{Compensation ou piste} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  Trafic interne à un VLAN non filtré par pfSense (DC01 et FS01, postes
+  entre eux)
+    & Une machine compromise joint ses voisines sans passer par le
+      pare-feu
+    & Pare-feu Windows piloté par GPO ; flux nécessaires entre DC01 et
+      FS01 listés en mission~6. Piste : filtrage dans OVS, ou postes d'un
+      même VLAN isolés entre eux \\
+  \sep
+  SIEM01 dans le même VLAN que DC01 et FS01
+    & Leurs échanges ne passent pas par pfSense
+    & Pare-feu local de SIEM01 (nftables) : seulement les ports de l'agent,
+      et la console et SSH depuis ADMIN01 \\
+  \sep
+  SIEM01 unique et gourmand en mémoire (4 à 8~Go)
+    & S'il tombe, les journaux restent sur chaque machine mais ne sont plus
+      analysés
+    & Accepté dans le cadre du TP \\
+  \sep
+  pfSense, point unique de défaillance (R10)
+    & Coupure du réseau interne en cas de panne
+    & Accepté dans le cadre du TP ; configuration exportée \\
+  \sep
+  Consoles d'administration AD indisponibles sous Debian
+    & Comptes et GPO ne se gèrent pas directement depuis ADMIN01
+    & RDP sur DC01 depuis ADMIN01 : les outils s'exécutent sur le serveur
+      administré lui-même \\
+  \sep
+  Plage RPC dynamique large (F5)
+    & Ports 49152--65535 ouverts des postes vers DC01
+    & Limiter les ports RPC utilisés par AD, à étudier en mission~4 \\
+  \sep
+  Exfiltration via HTTPS autorisé (F8)
+    & Reste possible sans proxy filtrant, notamment pour le fichier clients
+      (R7)
+    & Alertes sur les volumes sortants anormaux (SIEM01), voir
+      mission~1 \\
+  \sep
+  Postes des bureaux et du chai dans la même zone
+    & Un poste compromis au chai voit les autres postes
+    & Piste : un VLAN distinct pour la logistique \\
+  \sep
+  Règles temporaires (F21, F22, GitHub)
+    & Elles reposent sur la rigueur de l'administrateur, qui peut oublier
+      de les désactiver
+    & Chaque activation et désactivation est enregistrée dans l'historique
+      des configurations de pfSense ; règles actives vérifiées lors des
+      contrôles réguliers \\
+  \sep
+  Période critique (novembre-décembre)
+    & Un changement raté bloquerait l'activité au pire moment
+    & Aucune modification majeure des règles pfSense ni de l'adressage
+      pendant cette période \\
+\end{longtable}
+}
+
+\paragraph{Évolution prévue : accès des commerciaux itinérants (phase~2).}
+L'accès à distance des commerciaux itinérants est hors périmètre.
+L'architecture le prévoit déjà :
+
+{
+\renewcommand{\arraystretch}{1.3}
+\begin{xltabular}{\textwidth}{l L}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Élément} & \textbf{Prévu} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  Zone             & \textbf{NOMADES} (par exemple \texttt{10.50.50.0/24}) \\
+  \sep
+  Accès            & \textbf{VPN sur pfSense} (OpenVPN ou WireGuard) \\
+  \sep
+  Authentification & \textbf{MFA}, dans le périmètre MFA étudié en mission~4 \\
+  \sep
+  Droits           & Partages Commercial et Commun, comme un poste de la zone POSTES \\
+  \sep
+  Statut           & Non réalisé dans ce TP : aucune entrée n'est ouverte depuis le WAN \\
+\end{xltabular}
+}

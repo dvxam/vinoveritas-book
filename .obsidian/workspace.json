@@ -1,0 +1,229 @@
+{
+  "main": {
+    "id": "dec86ae314befdde",
+    "type": "split",
+    "children": [
+      {
+        "id": "7bc0f0a88ecf3567",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "571258a91097f6e1",
+            "type": "leaf",
+            "state": {
+              "type": "pdf",
+              "state": {
+                "file": "typst/rapport_tp_windows.pdf"
+              },
+              "icon": "lucide-file-text",
+              "title": "rapport_tp_windows"
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "vertical"
+  },
+  "left": {
+    "id": "e1073ef05147a01a",
+    "type": "split",
+    "children": [
+      {
+        "id": "7f21036cff9c1f2b",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "ba9e3d1735147cab",
+            "type": "leaf",
+            "state": {
+              "type": "file-explorer",
+              "state": {
+                "sortOrder": "alphabetical",
+                "autoReveal": false,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-folder-closed",
+              "title": "Files"
+            }
+          },
+          {
+            "id": "e0a08fa8202d38f9",
+            "type": "leaf",
+            "state": {
+              "type": "search",
+              "state": {
+                "query": "",
+                "matchingCase": false,
+                "explainSearch": false,
+                "collapseAll": false,
+                "extraContext": false,
+                "sortOrder": "alphabetical"
+              },
+              "icon": "lucide-search",
+              "title": "Search"
+            }
+          },
+          {
+            "id": "059e70a81fa84934",
+            "type": "leaf",
+            "state": {
+              "type": "bookmarks",
+              "state": {
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-bookmark",
+              "title": "Bookmarks"
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "horizontal",
+    "width": 200
+  },
+  "right": {
+    "id": "96faed3e1b4ac065",
+    "type": "split",
+    "children": [
+      {
+        "id": "72ca31dc2fabe31d",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "467e0052c64624fa",
+            "type": "leaf",
+            "state": {
+              "type": "backlink",
+              "state": {
+                "file": "typst/rapport_tp_windows.pdf",
+                "collapseAll": true,
+                "extraContext": false,
+                "sortOrder": "alphabetical",
+                "showSearch": true,
+                "searchQuery": "",
+                "backlinkCollapsed": false,
+                "unlinkedCollapsed": true
+              },
+              "icon": "links-coming-in",
+              "title": "Backlinks"
+            }
+          },
+          {
+            "id": "ba4efabedf7189b2",
+            "type": "leaf",
+            "state": {
+              "type": "outgoing-link",
+              "state": {
+                "file": "notes/Cartographie des flux.md",
+                "linksCollapsed": false,
+                "unlinkedCollapsed": true
+              },
+              "icon": "links-going-out",
+              "title": "Outgoing links"
+            }
+          },
+          {
+            "id": "d99d201867c2f44d",
+            "type": "leaf",
+            "state": {
+              "type": "tag",
+              "state": {
+                "sortOrder": "frequency",
+                "useHierarchy": true,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-tags",
+              "title": "Tags"
+            }
+          },
+          {
+            "id": "98ee332d62af1e62",
+            "type": "leaf",
+            "state": {
+              "type": "all-properties",
+              "state": {
+                "sortOrder": "frequency",
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-archive",
+              "title": "All properties"
+            }
+          },
+          {
+            "id": "b057836e128471a9",
+            "type": "leaf",
+            "state": {
+              "type": "outline",
+              "state": {
+                "file": "notes/Cartographie des flux.md",
+                "followCursor": false,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-list",
+              "title": "Outline"
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "horizontal",
+    "width": 300
+  },
+  "left-ribbon": {
+    "hiddenItems": {
+      "switcher:Open quick switcher": false,
+      "graph:Open graph view": false,
+      "canvas:Create new canvas": false,
+      "daily-notes:Open today's daily note": false,
+      "templates:Insert template": false,
+      "command-palette:Open command palette": false,
+      "bases:Create new base": false,
+      "latex-studio:Compile active LaTeX document": false
+    }
+  },
+  "active": "571258a91097f6e1",
+  "lastOpenFiles": [
+    ".git/hooks/update.sample",
+    ".git/hooks/push-to-checkout.sample",
+    ".git/hooks/pre-rebase.sample",
+    ".git/hooks/prepare-commit-msg.sample",
+    ".git/hooks/pre-receive.sample",
+    ".git/hooks/pre-push.sample",
+    ".git/hooks/pre-merge-commit.sample",
+    ".git/hooks/pre-applypatch.sample",
+    ".git/hooks/pre-commit.sample",
+    ".git/hooks/commit-msg.sample",
+    ".git/hooks/post-update.sample",
+    "drafts/Mission 3 - Brouillon.md",
+    "drafts/Mission 2 - Brouillon.md",
+    ".claude/skills/drafts-to-latex/SKILL.md",
+    "Untitled.canvas",
+    "README.md",
+    "drafts/Mission 1 - Brouillon.md",
+    "notes/CI avec Dagger.md",
+    "drafts/Mission 5 - Brouillon.md",
+    "drafts/Mission 4 - Brouillon.md",
+    "notes/Labo chez OVH avec Proxmox et Terraform.md",
+    "notes/Automatisation Ansible.md",
+    "notes/Cartographie des flux.md",
+    "infra/README.md",
+    "vinoveritas/Untitled.md",
+    "CLAUDE.md",
+    "file:/Users/dvxam/Downloads/Contexte et Mission 1.md",
+    "versions/version 0/Mission 2 - Brouillon.md",
+    "versions/version 0/Mission 1 - Brouillon.md",
+    "versions/version 0/Contexte - Brouillon.md",
+    "Mission 1 - Brouillon.md",
+    "envoi/Contexte et Mission 1.md",
+    "reviews/1-review-current-state.md",
+    "drafts/Contexte - Brouillon.md",
+    ".claude/skills/brouillon-vers-latex/SKILL.md",
+    "brouillons/Contexte - Brouillon.md",
+    "brouillons/Untitled.md"
+  ]
+}

@@ -1,0 +1,327 @@
+% ==================================================================
+% Mission 4 -- Active Directory et identités
+% Source : drafts/Mission 4 - Brouillon.md
+%
+% Questions encore ouvertes (à trancher avant le rendu) :
+%   - Administrator : le renommer, ou le désactiver une fois Ansible passé
+%     sur un compte adm- dédié ?
+%   - OU Serveurs pour FS01 ?
+%   - mot de passe DSRM distinct de celui d'Administrator
+% ==================================================================
+\section{Mission 4 -- Active Directory et identités}
+
+
+% ------------------------------------------------------------------
+\subsection{Installation du domaine}
+% ------------------------------------------------------------------
+DC01 (Windows Server 2022) s'installe sans intervention : nom, adresse
+fixe \texttt{10.50.20.10/24}, mot de passe d'Administrator et WinRM en
+HTTPS sont posés par le fichier \texttt{autounattend.xml}. Le pare-feu
+Windows n'ouvre WinRM qu'au réseau ADMIN (\texttt{10.50.10.0/24}). Le
+reste est fait par Ansible depuis ADMIN01 (flux F11), rôle \texttt{dc01} :
+
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{P{2.8cm} L L}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Élément} & \textbf{Valeur} & \textbf{Pourquoi} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  Forêt et domaine
+    & \texttt{vinoveritas.local}, NetBIOS \texttt{VINOVERITAS}
+    & Domaine du contexte \\
+  \sep
+  Contrôleur
+    & DC01, seul contrôleur, maître des opérations
+    & Maquette d'un seul site \\
+  \sep
+  DNS
+    & Rôle DNS installé avec le domaine ; DC01 utilise son propre DNS
+      (\texttt{127.0.0.1})
+    & Zone \texttt{vinoveritas.local} intégrée à l'AD \\
+  \sep
+  Redirecteur
+    & pfSense (\texttt{10.50.20.1}) pour les noms hors du domaine
+    & Les serveurs n'ont pas le droit d'interroger un DNS sur Internet
+      (seul 443 sort, F10) ; F9 \\
+  \sep
+  Heure
+    & DC01 (émulateur PDC) prend l'heure de pfSense, et la donne au
+      domaine
+    & Kerberos refuse un écart de plus de 5~minutes ; F9 \\
+  \sep
+  Enregistrements fixes
+    & \texttt{pfsense} \texttt{10.50.10.1}, \texttt{ovs}
+      \texttt{10.50.10.2}, \texttt{admin01} \texttt{10.50.10.10},
+      \texttt{siem01} \texttt{10.50.20.30}
+    & Machines hors du domaine : elles ne s'inscrivent pas elles-mêmes
+      dans le DNS \\
+  \sep
+  Bureau à distance
+    & Activé, ouvert dans le pare-feu Windows au seul réseau ADMIN
+    & Les consoles AD et GPO s'utilisent en RDP depuis ADMIN01 (F11) \\
+\end{xltabular}
+}
+
+{\footnotesize
+\begin{verbatim}
+- name: Create the forest and promote DC01
+  microsoft.ad.domain:
+    dns_domain_name: vinoveritas.local
+    domain_netbios_name: VINOVERITAS
+    safe_mode_password: "{{ windows_admin_password }}"
+    install_dns: true
+    reboot: true
+\end{verbatim}
+}
+
+Les enregistrements fixes portent l'adresse des machines dans leur zone,
+jamais celle de leur lien temporaire : \texttt{ssh ovs} depuis ADMIN01
+mène à l'interface \texttt{mgmt} d'OVS (F14). ADMIN01 utilise DC01 comme
+DNS (F12), avec \texttt{vinoveritas.local} en suffixe de recherche.
+
+Contrôle (\texttt{verify.yml} du rôle \texttt{dc01}) : DC01 est contrôleur
+du domaine ; il résout un nom du domaine et un nom Internet (par le
+redirecteur) ; chaque machine hors du domaine a son adresse dans les
+zones.
+
+\capture{m4-01-dns.png}{Domaine et DNS}
+
+
+% ------------------------------------------------------------------
+\subsection{Unités d'organisation}
+% ------------------------------------------------------------------
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{l L l}
+  \toprule
+  \rowcolor{entete}
+  \textbf{OU} & \textbf{Contenu} & \textbf{Créée par} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  \texttt{Utilisateurs}    & Une sous-OU par service : Direction, RH,
+                             Comptabilite, Informatique, Commercial,
+                             Logistique                          & \texttt{ad\_users} \\
+  \sep
+  \texttt{Administrateurs} & Comptes d'administration \texttt{adm-}
+                                                                 & \texttt{ad\_users} \\
+  \sep
+  \texttt{Groupes}         & Groupes d'accès \texttt{GG\_} et
+                             \texttt{DL\_} (mission~5)           & \texttt{ad\_groups} \\
+  \sep
+  \texttt{Postes}          & Postes de travail (CLIENT01)        & \texttt{client01.yml} \\
+\end{xltabular}
+}
+
+Les comptes d'administration sont dans une OU à part : une GPO pourra leur
+interdire l'ouverture de session sur les postes de travail sans toucher aux
+comptes de travail. Les postes sont aussi dans leur OU : les GPO de
+durcissement des postes la ciblent, sans toucher aux serveurs.
+
+Une OU par service sert à appliquer des GPO propres à un service et à
+déléguer leur gestion, pas à donner des droits : les droits sur les
+fichiers passent par les groupes (mission~5).
+
+DC01 reste dans \texttt{Domain Controllers}, l'OU par défaut des
+contrôleurs. FS01 est dans \texttt{Computers}, le conteneur par défaut,
+sur lequel on ne peut pas lier de GPO.
+
+\capture{m4-02-ou.png}{Unités d'organisation}
+
+
+% ------------------------------------------------------------------
+\subsection{Comptes}
+% ------------------------------------------------------------------
+Un compte nominatif par personne (R3 : fin du compte partagé).
+Identifiant \texttt{prenom.nom}, sans accent, 20~caractères au plus
+(limite de l'identifiant Windows, vérifiée par le playbook, \texttt{adm-}
+compris). Chaque compte est rangé dans l'OU de son service et membre du
+groupe global de son service (\texttt{GG\_<service>}), qui lui donne ses
+droits sur les partages (mission~5).
+
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{l l l L}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Identifiant} & \textbf{Nom} & \textbf{Service} & \textbf{Fonction} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  \texttt{helene.garnier}  & Hélène Garnier  & Direction    & Directrice générale \\
+  \sep
+  \texttt{paul.lefevre}    & Paul Lefèvre    & Direction    & Directeur administratif et financier \\
+  \sep
+  \texttt{sophie.morel}    & Sophie Morel    & RH           & Responsable RH \\
+  \sep
+  \texttt{julien.fabre}    & Julien Fabre    & RH           & Gestionnaire paie \\
+  \sep
+  \texttt{claire.martin}   & Claire Martin   & Comptabilité & Responsable comptable \\
+  \sep
+  \texttt{nicolas.roux}    & Nicolas Roux    & Comptabilité & Comptable fournisseurs \\
+  \sep
+  \texttt{emilie.faure}    & Émilie Faure    & Comptabilité & Comptable clients \\
+  \sep
+  \texttt{thomas.bernard}  & Thomas Bernard  & Informatique & Responsable informatique \\
+  \sep
+  \texttt{lea.girard}      & Léa Girard      & Informatique & Technicienne systèmes et réseaux \\
+  \sep
+  \texttt{antoine.durand}  & Antoine Durand  & Commercial   & Directeur commercial \\
+  \sep
+  \texttt{camille.petit}   & Camille Petit   & Commercial   & Commerciale grands comptes \\
+  \sep
+  \texttt{hugo.lambert}    & Hugo Lambert    & Commercial   & Commercial export \\
+  \sep
+  \texttt{marc.blanc}      & Marc Blanc      & Logistique   & Responsable logistique \\
+  \sep
+  \texttt{ines.robin}      & Inès Robin      & Logistique   & Préparatrice de commandes \\
+  \sep
+  \texttt{lucas.chevalier} & Lucas Chevalier & Logistique   & Chef de chai \\
+\end{xltabular}
+}
+
+Chaque personne est une ligne de données ; le rôle \texttt{ad\_users} en
+déduit le compte, son OU et son groupe :
+
+{\footnotesize
+\begin{verbatim}
+users:
+  - { login: claire.martin, first: Claire, last: Martin,
+      department: Comptabilite, title: Responsable comptable }
+  - { login: thomas.bernard, first: Thomas, last: Bernard,
+      department: Informatique, title: Responsable informatique, admin: true }
+\end{verbatim}
+}
+
+\textbf{Mot de passe initial} : aléatoire (24~caractères), différent pour
+chaque compte, à changer à la première connexion. Il est créé sur ADMIN01,
+dans un fichier par compte lisible par son seul propriétaire, et n'est
+jamais versionné. Seul un nouveau compte reçoit un mot de passe expiré :
+relancer le playbook ne touche pas au mot de passe qu'un utilisateur a déjà
+choisi.
+
+\capture{m4-03-comptes.png}{Comptes d'un service}
+
+
+% ------------------------------------------------------------------
+\subsection{Comptes d'administration (mesure 7, R5)}
+% ------------------------------------------------------------------
+Les membres du service Informatique ont deux comptes :
+\begin{itemize}[nosep]
+  \item un \textbf{compte de travail} (\texttt{thomas.bernard}), sans aucun
+        droit d'administration, pour la messagerie et les fichiers ;
+  \item un \textbf{compte d'administration}
+        (\texttt{adm-thomas.bernard}), membre de \texttt{Domain Admins},
+        utilisé seulement depuis ADMIN01.
+\end{itemize}
+
+Un courriel piégé ouvert avec le compte de travail ne donne donc pas les
+droits d'administrateur du domaine. \texttt{Domain Admins} ne contient que
+\texttt{Administrator} (utilisé par Ansible) et les comptes \texttt{adm-}
+(\texttt{adm-thomas.bernard}, \texttt{adm-lea.girard}) : c'est vérifié par
+le playbook (constat de l'audit : utilisateurs administrateurs).
+
+
+% ------------------------------------------------------------------
+\subsection{Jonction de CLIENT01}
+% ------------------------------------------------------------------
+CLIENT01 (Windows~11 Entreprise) s'installe sans intervention, comme les
+serveurs, mais reçoit son adresse du DHCP de pfSense : bail fixe
+\texttt{10.50.30.10}, DNS = DC01. Il trouve donc le domaine sans réglage
+sur le poste. WinRM n'est ouvert qu'au réseau ADMIN, et pfSense ne le
+laisse passer que pendant l'intervention (règle temporaire F21).
+
+Rôle \texttt{client01}, depuis ADMIN01 :
+\begin{enumerate}[nosep]
+  \item création de l'OU \texttt{Postes} sur DC01 ;
+  \item jonction au domaine, directement dans l'OU \texttt{Postes} ;
+  \item groupe Administrateurs local réduit à \texttt{Administrator} et
+        \texttt{VINOVERITAS\textbackslash Domain Admins} : toute autre
+        entrée est retirée, y compris un utilisateur ajouté à la main
+        (constat de l'audit : utilisateurs administrateurs, mesures 1 et 2,
+        R1, R2) ;
+  \item agent Wazuh (mission~7, F23).
+\end{enumerate}
+
+{\footnotesize
+\begin{verbatim}
+- name: Only Administrator and Domain Admins in the local Administrators group
+  ansible.windows.win_group_membership:
+    name: Administrators
+    members: [Administrator, VINOVERITAS\Domain Admins]
+    state: pure
+\end{verbatim}
+}
+
+Contrôle (\texttt{verify.yml} du rôle \texttt{client01}) : membre du
+domaine, dans l'OU \texttt{Postes} ; adresse et DNS reçus du DHCP, DNS =
+DC01 ; seuls les membres prévus dans les administrateurs locaux.
+
+Déroulé : activer F21, lancer \texttt{client01.yml}, désactiver F21 (tests
+T15 et T16 de la mission~3).
+
+\capture{m4-04-client01-domaine.png}{Poste joint au domaine}
+\capture{m4-05-client01-admins.png}{Administrateurs locaux}
+
+
+% ------------------------------------------------------------------
+\subsection{GPO}
+% ------------------------------------------------------------------
+\todo{GPO : durcissement des postes, comptes adm- interdits sur les
+postes, stratégie de mots de passe et de verrouillage, audit, pare-feu
+Windows}
+
+
+% ------------------------------------------------------------------
+\subsection{Étude MFA}
+% ------------------------------------------------------------------
+\todo{étude MFA}
+
+
+% ------------------------------------------------------------------
+\subsection{Tests}
+% ------------------------------------------------------------------
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{c L P{3.2cm} l}
+  \toprule
+  \rowcolor{entete}
+  \textbf{\#} & \textbf{Test} & \textbf{Résultat attendu}
+    & \textbf{Résultat} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  T1 & \texttt{verify.yml} du rôle \texttt{dc01} : contrôleur du domaine,
+       résolution interne et Internet, enregistrements fixes
+     & Tout en \texttt{ok}                     & à capturer \\
+  \sep
+  T2 & \texttt{verify.yml} du rôle \texttt{ad\_users} : chaque compte actif,
+       dans son OU et son \texttt{GG\_} ; \texttt{Domain Admins} limité à
+       \texttt{Administrator} et aux \texttt{adm-}
+     & Tout en \texttt{ok}                     & OK \\
+  \sep
+  T3 & Relance d'\texttt{ad\_users.yml}
+     & Aucun changement (\texttt{changed=0})   & OK \\
+  \sep
+  T4 & Première connexion d'un compte de travail sur CLIENT01
+     & Changement de mot de passe demandé      & à faire \\
+  \sep
+  T5 & \texttt{verify.yml} du rôle \texttt{client01}
+     & Tout en \texttt{ok}                     & à faire \\
+  \sep
+  T6 & Compte de travail du service Informatique : ouvrir la console
+       \emph{Utilisateurs et ordinateurs AD} et créer un compte
+     & Refusé (pas de droit d'administration)  & à faire \\
+\end{xltabular}
+}

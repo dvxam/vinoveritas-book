@@ -1,0 +1,932 @@
+% ==================================================================
+% Mission 3 -- Sécurisation réseau
+% Source : drafts/Mission 3 - Brouillon.md
+%
+% Questions encore ouvertes (à trancher avant le rendu) :
+%   - tests SIEM01 (F23 à F26) reportés en mission 7
+% Tranché : les réseaux libvirt laissent passer les trames 802.1Q ;
+% DHCP des postes sur pfSense ; fichiers .link nommés 10-<segment>.link ;
+% SSH de pfSense pas encore en « Public Key Only » (écarts, fin de section).
+%
+% Captures : macro \capture{fichier}{légende} (préambule). Tant que le
+% fichier n'est pas dans latex/captures/, un cadre « à compléter » s'affiche.
+% ==================================================================
+\section{Mission 3 -- Sécurisation réseau}
+
+
+% ------------------------------------------------------------------
+\subsection{Démarche}
+% ------------------------------------------------------------------
+Cette mission met en place le réseau conçu en mission~2 :
+\begin{enumerate}[nosep]
+  \item créer les réseaux virtuels, avant toute VM ;
+  \item déployer Open vSwitch et pfSense ;
+  \item appliquer la matrice des flux sous forme de règles pfSense
+        commentées ;
+  \item limiter les accès d'administration à la zone ADMIN ;
+  \item tester chaque flux autorisé et chaque flux refusé ;
+  \item évaluer ce qui reste ouvert : les communications latérales et les
+        sorties Internet.
+\end{enumerate}
+
+Tout est décrit sous forme de code, puis appliqué par des outils :
+\begin{itemize}[nosep]
+  \item \textbf{OpenTofu} crée les réseaux et les VM (dossier
+        \texttt{2-lab/}, un fichier par machine) ;
+  \item \textbf{Ansible} configure l'intérieur des machines : OVS
+        (\texttt{ovs.yml}), pfSense (\texttt{pfsense.yml}).
+\end{itemize}
+
+Chaque rôle Ansible a un fichier \texttt{verify.yml} qui contrôle le
+résultat sans rien modifier. Relancer un playbook sans qu'il change rien
+(\texttt{changed=0}) montre aussi que la configuration en place est bien
+celle décrite.
+
+
+% ------------------------------------------------------------------
+\subsection{Création des réseaux virtuels}
+% ------------------------------------------------------------------
+La maquette tourne sur un serveur dédié loué chez OVH : Debian~13 avec
+KVM/libvirt, administré par un tunnel WireGuard. Comme l'hyperviseur
+VMware du sujet, ce serveur ne fait que porter la maquette : ce n'est pas
+un actif de Vino Veritas.
+
+Avant d'installer les machines, je crée tous les réseaux virtuels. Chaque
+machine a son propre réseau libvirt isolé qui la relie à OVS, comme un
+câble vers un port du commutateur. Ces segments n'ont ni adresse sur le
+serveur, ni DHCP, ni sortie : seules les VM qui y sont branchées se
+voient.
+
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{l l L l}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Réseau libvirt} & \textbf{Type} & \textbf{Relie}
+    & \textbf{VLAN côté OVS} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  \texttt{nat} (\texttt{192.168.206.0/24})
+                      & NAT vers Internet
+                      & pfSense (em0, WAN) : joue le réseau de l'école & --- \\
+  \sep
+  \texttt{seg-trunk}  & Isolé & pfSense (em1) $\leftrightarrow$ OVS (\texttt{seg-trunk})   & Trunk 10, 20, 30, 40 \\
+  \sep
+  \texttt{seg-admin}  & Isolé & ADMIN01 $\leftrightarrow$ OVS (\texttt{seg-admin})         & 10 \\
+  \sep
+  \texttt{seg-dc}     & Isolé & DC01 $\leftrightarrow$ OVS (\texttt{seg-dc})               & 20 \\
+  \sep
+  \texttt{seg-fs}     & Isolé & FS01 $\leftrightarrow$ OVS (\texttt{seg-fs})               & 20 \\
+  \sep
+  \texttt{seg-cli}    & Isolé & CLIENT01 $\leftrightarrow$ OVS (\texttt{seg-cli})          & 30 \\
+  \sep
+  \texttt{seg-backup} & Isolé & BACKUP01 $\leftrightarrow$ OVS (\texttt{seg-backup})       & 40 \\
+  \sep
+  \texttt{seg-siem}   & Isolé & SIEM01 $\leftrightarrow$ OVS (\texttt{seg-siem})           & 20 \\
+\end{xltabular}
+}
+
+Les segments sont déclarés en une seule ressource OpenTofu
+(\texttt{2-lab/network.tf}) :
+
+{\footnotesize
+\begin{verbatim}
+resource "libvirt_network" "segment" {
+  for_each  = toset(["seg-trunk", "seg-admin", "seg-dc", "seg-fs", "seg-cli",
+                     "seg-backup", "seg-siem"])
+  name      = each.key
+  autostart = true
+  bridge    = { name = each.key }   # pas d'adresse, pas de DHCP : un câble
+}
+\end{verbatim}
+}
+
+Chaque carte réseau a une \textbf{adresse MAC fixe}
+(\texttt{02:50:00:00:<VLAN>:<machine>}, par exemple
+\texttt{02:50:00:00:20:10} pour DC01). Elle ne change pas quand une VM est
+reconstruite : OVS et le bail DHCP de CLIENT01 continuent de la
+reconnaître.
+
+Ordre de création :
+\begin{enumerate}[nosep]
+  \item \texttt{tofu apply} dans \texttt{2-lab/} : réseaux, puis VM ;
+  \item \textbf{installation des systèmes} :
+        \begin{itemize}[nosep]
+          \item les VM Debian (ADMIN01, OVS, SIEM01) démarrent sur l'image
+                cloud de Debian~13, configurée par cloud-init (nom,
+                adresses, clé SSH) ;
+          \item les VM Windows (DC01, FS01, CLIENT01) s'installent sans
+                intervention (fichier \texttt{autounattend.xml}) ;
+          \item pfSense est installé à la console, avec le minimum pour
+                qu'Ansible prenne la suite (WAN, VLAN~10, SSH) ;
+        \end{itemize}
+  \item démarrer pfSense, puis OVS, puis les autres machines ;
+  \item \textbf{configuration par Ansible}, lancé depuis ADMIN01 vers les
+        machines Windows (à travers pfSense, F11), et depuis le poste de
+        l'administrateur vers OVS et pfSense.
+\end{enumerate}
+
+\textbf{Liens temporaires.} Tant que pfSense ne route pas encore la zone
+ADMIN vers Internet, trois VM Debian gardent une carte sur le réseau
+\texttt{nat} :
+\begin{itemize}[nosep]
+  \item \textbf{ADMIN01} (\texttt{192.168.206.10}) : installation des
+        paquets, et accès depuis le poste de l'administrateur ;
+  \item \textbf{OVS} (adresse DHCP) : premier passage d'\texttt{ovs.yml},
+        qui crée justement l'interface \texttt{mgmt} par laquelle OVS est
+        administré ensuite ;
+  \item \textbf{SIEM01} (\texttt{192.168.206.30}) : téléchargement de
+        Wazuh.
+\end{itemize}
+
+Sur ces trois machines, une route vers \texttt{10.50.0.0/16} passe par
+pfSense : le trafic vers les autres zones traverse bien le pare-feu, même
+pendant cette phase. Les VM Windows n'ont aucune carte temporaire : elles
+ne sont joignables que par leur segment, donc par pfSense. Les liens
+temporaires sont retirés à la fin (test T22).
+
+Seule la carte WAN de pfSense est sur le réseau \texttt{nat} de façon
+durable : c'est l'équivalent du réseau de l'école.
+
+\capture{m3-01-libvirt-reseaux.png}{Réseaux libvirt}
+\capture{m3-02-libvirt-pfsense-cartes.png}{Cartes réseau de pfSense}
+
+
+% ------------------------------------------------------------------
+\subsection{Déploiement d'Open vSwitch}
+% ------------------------------------------------------------------
+\begin{itemize}[nosep]
+  \item VM Debian~13 avec une carte réseau par segment (voir la section
+        précédente), plus le paquet \texttt{openvswitch-switch}.
+  \item \textbf{Chaque carte porte le nom de son segment}
+        (\texttt{seg-trunk}, \texttt{seg-admin}, \texttt{seg-dc}\ldots).
+        Sans cela, Debian leur donne des noms qui dépendent de leur place
+        sur le bus PCI (\texttt{enp2s0}, \texttt{enp3s0}\ldots) et ne
+        disent pas à quelle machine mène chaque port. Un fichier
+        \texttt{.link} par carte, dans \texttt{/etc/systemd/network/},
+        associe son adresse MAC au nom voulu.
+  \item Un pont \texttt{br0} : le port vers pfSense en trunk, un port
+        d'accès par machine, et une interface interne \texttt{mgmt} pour
+        administrer OVS depuis le VLAN~10.
+  \item La configuration est enregistrée dans la base d'OVS : elle survit
+        au redémarrage de la VM.
+  \item Les cartes \texttt{seg-*} sont activées sans adresse par
+        systemd-networkd : OVS les ajoute au pont sans les activer, et une
+        carte désactivée ne transporte rien.
+\end{itemize}
+
+{\footnotesize
+\begin{verbatim}
+[Match]
+MACAddress=02:50:00:00:01:10
+
+[Link]
+Name=seg-admin
+\end{verbatim}
+}
+
+Le tableau des cartes est dans \texttt{ansible/host\_vars/ovs.yml} ; le
+rôle \texttt{ovs} en déduit les fichiers \texttt{.link} et les ports :
+
+{\footnotesize
+\begin{verbatim}
+ovs_cards:
+  - { link: seg-trunk,  mac: "02:50:00:00:01:01" }            # sans VLAN : trunk
+  - { link: seg-admin,  mac: "02:50:00:00:01:10", vlan: 10 }  # ADMIN01
+  - { link: seg-dc,     mac: "02:50:00:00:01:20", vlan: 20 }  # DC01
+  - { link: seg-fs,     mac: "02:50:00:00:01:21", vlan: 20 }  # FS01
+  - { link: seg-siem,   mac: "02:50:00:00:01:22", vlan: 20 }  # SIEM01
+  - { link: seg-cli,    mac: "02:50:00:00:01:30", vlan: 30 }  # CLIENT01
+  - { link: seg-backup, mac: "02:50:00:00:01:40", vlan: 40 }  # BACKUP01
+
+- name: Add one port per card, with its VLAN
+  openvswitch.openvswitch.openvswitch_port:
+    bridge: br0
+    port: "{{ item.link }}"
+    tag: "{{ item.vlan | default(omit) }}"
+  loop: "{{ ovs_cards }}"
+\end{verbatim}
+}
+
+Ce qui équivaut à :
+
+{\footnotesize
+\begin{verbatim}
+ovs-vsctl add-br br0
+ovs-vsctl add-port br0 seg-trunk                  # vers pfSense, toutes les VLAN
+ovs-vsctl add-port br0 seg-admin tag=10           # ADMIN01
+ovs-vsctl add-port br0 seg-dc tag=20              # DC01
+ovs-vsctl add-port br0 seg-fs tag=20              # FS01
+ovs-vsctl add-port br0 seg-siem tag=20            # SIEM01
+ovs-vsctl add-port br0 seg-cli tag=30             # CLIENT01
+ovs-vsctl add-port br0 seg-backup tag=40          # BACKUP01
+ovs-vsctl add-port br0 mgmt tag=10 -- set interface mgmt type=internal
+\end{verbatim}
+}
+
+L'interface \texttt{mgmt} reçoit l'adresse \texttt{10.50.10.2/24}
+(fichier systemd-networkd), avec une route vers \texttt{10.50.0.0/16} par
+pfSense (\texttt{10.50.10.1}).
+
+Contrôle (\texttt{verify.yml} du rôle \texttt{ovs}) : chaque carte est un
+port de \texttt{br0} avec son VLAN, le trunk n'en a pas, \texttt{mgmt} est
+dans le VLAN~10 avec son adresse. Vérifié aussi après un redémarrage de la
+VM.
+
+\capture{m3-03-libvirt-ovs-cartes.png}{Cartes réseau d'OVS}
+\capture{m3-04-ovs-vsctl-show.png}{Configuration d'OVS}
+
+
+% ------------------------------------------------------------------
+\subsection{Déploiement de pfSense}
+% ------------------------------------------------------------------
+pfSense CE~2.7.2 (dernière version CE publiée en ISO). La console n'a
+servi qu'au minimum : WAN, VLAN~10 sur \texttt{em1}, adresse
+\texttt{10.50.10.1}, SSH. Tout le reste est fait par le rôle Ansible
+\texttt{pfsense} (collection \texttt{pfsensible.core}), à partir des
+données de \texttt{ansible/\allowbreak host\_vars/\allowbreak pfsense.yml}, reprises de la
+mission~2.
+
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{l l c l L}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Interface pfSense} & \textbf{Carte} & \textbf{VLAN}
+    & \textbf{Adresse} & \textbf{Rôle} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  WAN        & em0    & --- & DHCP (réseau \texttt{nat})  & Sortie vers Internet \\
+  \sep
+  ADMIN      & em1.10 & 10  & \texttt{10.50.10.1/24}      & Passerelle de la zone ADMIN \\
+  \sep
+  SERVEURS   & em1.20 & 20  & \texttt{10.50.20.1/24}      & Passerelle de la zone SERVEURS \\
+  \sep
+  POSTES     & em1.30 & 30  & \texttt{10.50.30.1/24}      & Passerelle de la zone POSTES, serveur DHCP \\
+  \sep
+  SAUVEGARDE & em1.40 & 40  & \texttt{10.50.40.1/24}      & Passerelle de la zone SAUVEGARDE \\
+\end{xltabular}
+}
+
+{\footnotesize
+\begin{verbatim}
+pfsense_zones:
+  - { name: ADMIN, vlan: 10, address: 10.50.10.1 }
+  - { name: SERVEURS, vlan: 20, address: 10.50.20.1 }
+  - { name: POSTES, vlan: 30, address: 10.50.30.1 }
+  - { name: SAUVEGARDE, vlan: 40, address: 10.50.40.1 }
+\end{verbatim}
+}
+
+Services activés sur pfSense :
+\begin{itemize}[nosep]
+  \item \textbf{DHCP} sur POSTES uniquement : plage
+        \texttt{10.50.30.100}--\texttt{.199}, DNS distribué = DC01
+        (\texttt{10.50.20.10}), domaine \texttt{vinoveritas.local}.
+        \textbf{Bail fixe} pour CLIENT01 (\texttt{10.50.30.10}, hors de la
+        plage), pour qu'Ansible le trouve toujours à la même adresse.
+  \item \textbf{Résolveur DNS} (Unbound) : actif sur ADMIN, SERVEURS et
+        SAUVEGARDE, pas sur POSTES (X5). Les règles ne l'ouvrent qu'à DC01
+        (redirecteur, F9), à OVS et à BACKUP01 (F19).
+  \item \textbf{NTP} : pfSense se synchronise sur Internet et sert l'heure
+        à DC01 (F9), qui la redistribue au domaine.
+  \item \textbf{NAT sortant} automatique sur le WAN (il couvre les quatre
+        zones), \textbf{aucune redirection de port} (X1).
+  \item \textbf{Journaux} (pare-feu, système, authentification) envoyés en
+        syslog à SIEM01 (port 514, F26).
+\end{itemize}
+
+\capture{m3-05-pfsense-interfaces.png}{Affectation des interfaces}
+\capture{m3-06-pfsense-dhcp.png}{Serveur DHCP des postes}
+\capture{m3-07-pfsense-dashboard.png}{Tableau de bord pfSense}
+
+
+% ------------------------------------------------------------------
+\subsection{Politique de filtrage}
+% ------------------------------------------------------------------
+Principes :
+\begin{itemize}[nosep]
+  \item \textbf{Refus par défaut} : sur chaque interface, ce qui n'est pas
+        autorisé est bloqué par la règle de blocage par défaut de pfSense,
+        qui est \textbf{journalisée}. Les tentatives apparaissent donc dans
+        les journaux, puis dans SIEM01.
+  \item \textbf{Une règle = un flux autorisé de la matrice} : chaque règle
+        porte en description le numéro du flux (par exemple « F7 SMB
+        FS01 »). Elle est posée sur l'interface par laquelle le trafic
+        entre dans pfSense.
+  \item \textbf{Les flux refusés (X1 à X8) n'ont pas de règle à eux} :
+        aucune règle ne les autorise, donc ils tombent sur le blocage par
+        défaut. Aucune règle large (« tout vers tout ») n'existe : les
+        règles « allow all » créées par la console sont supprimées par le
+        rôle.
+  \item \textbf{Règles temporaires} (F21, F22) : créées désactivées, puis
+        activées le temps d'une intervention et désactivées ensuite, par un
+        playbook dédié (\texttt{pfsense\_temporary.yml}).
+  \item \textbf{Alias} pour garder des règles lisibles :
+\end{itemize}
+
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{P{4.2cm} L P{2.4cm}}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Alias} & \textbf{Contenu} & \textbf{Utilisé par} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  \texttt{DC01}, \texttt{FS01}, \texttt{SIEM01}, \texttt{ADMIN01},
+  \texttt{OVS}, \texttt{BACKUP01}
+    & Adresse de chaque machine                         & Toutes les zones \\
+  \sep
+  \texttt{BACKUP\_SOURCES}
+    & DC01 et FS01                                      & F15 \\
+  \sep
+  \texttt{PRIVATE\_NETS}
+    & \texttt{10.0.0.0/8}, \texttt{172.16.0.0/12}, \texttt{192.168.0.0/16}
+    & Règles « Internet » \\
+  \sep
+  \texttt{SORTIE\_ADMIN}
+    & \texttt{deb.debian.org}, \texttt{security.debian.org},
+      \texttt{github.com}, \texttt{packages.wazuh.com} & F18 \\
+  \sep
+  \texttt{AD\_TCP}
+    & 53, 88, 464, 389, 3268, 445, 135, 49152--65535    & F1--F5 \\
+  \sep
+  \texttt{AD\_UDP}
+    & 53, 88, 464, 389, 123                             & F1--F3, F6 \\
+  \sep
+  \texttt{WEB}            & 80, 443                     & F8 \\
+  \sep
+  \texttt{ADMIN\_SERVERS} & 3389, 5986                  & F11 \\
+  \sep
+  \texttt{WAZUH\_AGENT}   & 1514, 1515                  & F23, F24 \\
+  \sep
+  \texttt{SIEM\_ADMIN}    & 443, 22, 1514, 1515         & F25 \\
+\end{xltabular}
+}
+
+« Internet » est donc écrit « destination : tout sauf
+\texttt{PRIVATE\_NETS} ». Cela bloque aussi l'accès au réseau de l'école,
+qui est en adresses privées : les machines internes ne peuvent pas
+joindre les équipements de l'établissement.
+
+Les règles sont des données, une ligne par flux
+(\texttt{host\_vars/pfsense.yml}) :
+
+{\footnotesize
+\begin{verbatim}
+pfsense_rules:
+  - { name: F7 SMB FS01, interface: POSTES, protocol: tcp,
+      source: NET:POSTES, destination: FS01, port: 445 }
+  - { name: F21 WinRM POSTES (temporary), interface: ADMIN, protocol: tcp,
+      source: NET:ADMIN, destination: NET:POSTES, port: 5986, disabled: true }
+\end{verbatim}
+}
+
+\capture{m3-08-pfsense-alias.png}{Alias}
+
+
+\paragraph{Interface POSTES.}
+
+{
+\renewcommand{\arraystretch}{1.3}
+\setlength{\tabcolsep}{4pt}
+\small
+\begin{xltabular}{\textwidth}{c P{2.2cm} l P{2.6cm} P{2.3cm} L}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Ordre} & \textbf{Action} & \textbf{Source} & \textbf{Destination}
+    & \textbf{Port} & \textbf{Description} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  1   & Autoriser         & POSTES & \texttt{DC01}   & \texttt{AD\_TCP} (TCP)
+      & F1--F5 -- AD, DNS, Kerberos, GPO, jonction au domaine \\
+  \sep
+  2   & Autoriser         & POSTES & \texttt{DC01}   & \texttt{AD\_UDP} (UDP)
+      & F1--F3, F6 -- AD, DNS et heure \\
+  \sep
+  3   & Autoriser         & POSTES & \texttt{FS01}   & 445
+      & F7 -- partages \\
+  \sep
+  4   & Autoriser         & POSTES & tout sauf \texttt{PRIVATE\_NETS} & \texttt{WEB}
+      & F8 -- navigation \\
+  \sep
+  5   & Autoriser         & POSTES & \texttt{SIEM01} & \texttt{WAZUH\_AGENT}
+      & F23 -- journaux des postes \\
+  \sep
+  --- & Bloquer + journal & tout   & tout            & tout
+      & Refus par défaut : X3, X4, X5, X7 \\
+\end{xltabular}
+}
+
+Le DHCP des postes (F16) est autorisé automatiquement par pfSense quand le
+serveur DHCP est actif sur l'interface. Le DNS externe (X5) est refusé
+deux fois : aucune règle n'ouvre le port 53 ailleurs que vers DC01, et le
+résolveur de pfSense n'écoute pas sur POSTES.
+
+\capture{m3-09-regles-postes.png}{Règles de l'interface POSTES}
+
+
+\paragraph{Interface SERVEURS.}
+
+{
+\renewcommand{\arraystretch}{1.3}
+\setlength{\tabcolsep}{4pt}
+\small
+\begin{xltabular}{\textwidth}{c P{2.2cm} l L P{2cm} P{3cm}}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Ordre} & \textbf{Action} & \textbf{Source} & \textbf{Destination}
+    & \textbf{Port} & \textbf{Description} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  1   & Autoriser         & \texttt{DC01} & pfSense (SERVEURS address)       & 53 (TCP/UDP)
+      & F9 -- redirection DNS \\
+  \sep
+  2   & Autoriser         & \texttt{DC01} & pfSense (SERVEURS address)       & 123 (UDP)
+      & F9 -- heure \\
+  \sep
+  3   & Autoriser         & SERVEURS      & tout sauf \texttt{PRIVATE\_NETS} & 443
+      & F10 -- mises à jour \\
+  \sep
+  --- & Bloquer + journal & tout          & tout                             & tout
+      & Refus par défaut : X6, X7, X8 \\
+\end{xltabular}
+}
+
+\capture{m3-10-regles-serveurs.png}{Règles de l'interface SERVEURS}
+
+
+\paragraph{Interface ADMIN.}
+
+{
+\renewcommand{\arraystretch}{1.3}
+\setlength{\tabcolsep}{4pt}
+\small
+\begin{xltabular}{\textwidth}{c P{2cm} l L P{2.6cm} P{3.1cm}}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Ordre} & \textbf{Action} & \textbf{Source} & \textbf{Destination}
+    & \textbf{Port} & \textbf{Description} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  1   & Autoriser              & ADMIN            & SERVEURS
+      & \texttt{ADMIN\_SERVERS} & F11 -- RDP et WinRM vers les serveurs
+                                  Windows \\
+  \sep
+  2   & Autoriser              & ADMIN            & \texttt{DC01}
+      & 53                      & F12 -- DNS interne \\
+  \sep
+  3   & Autoriser              & ADMIN            & pfSense (ADMIN address)
+      & 443                     & F13 -- interface web du pare-feu \\
+  \sep
+  4   & Autoriser              & ADMIN            & pfSense (ADMIN address)
+      & 22                      & F13 -- SSH du pare-feu \\
+  \sep
+  5   & Autoriser              & ADMIN            & \texttt{SORTIE\_ADMIN}
+      & 443                     & F18 -- mises à jour, GitHub, agent
+                                  Wazuh \\
+  \sep
+  6   & Autoriser              & \texttt{OVS}     & pfSense (ADMIN address)
+      & 53                      & F19 -- DNS de la VM OVS \\
+  \sep
+  7   & Autoriser (désactivée) & ADMIN            & POSTES
+      & 5986                    & F21 -- règle temporaire \\
+  \sep
+  8   & Autoriser (désactivée) & \texttt{ADMIN01} & \texttt{BACKUP01}
+      & 22                      & F22 -- règle temporaire \\
+  \sep
+  9   & Autoriser              & ADMIN            & \texttt{SIEM01}
+      & \texttt{SIEM\_ADMIN}    & F25 -- console, SSH et agent Wazuh \\
+  \sep
+  --- & Bloquer + journal      & tout             & tout
+      & tout                    & Refus par défaut \\
+\end{xltabular}
+}
+
+F14 (ADMIN01 vers OVS en SSH) ne passe pas par pfSense : ADMIN01 et
+l'interface \texttt{mgmt} d'OVS sont dans le même VLAN.
+
+pfSense ajoute aussi sur ADMIN sa règle « anti-lockout » (SSH et HTTPS
+vers \texttt{10.50.10.1}), qui fait doublon avec F13. Elle est gardée
+comme filet de sécurité pendant la construction (section suivante).
+
+\capture{m3-11-regles-admin.png}{Règles de l'interface ADMIN}
+
+
+\paragraph{Interface SAUVEGARDE.}
+
+{
+\renewcommand{\arraystretch}{1.3}
+\setlength{\tabcolsep}{4pt}
+\small
+\begin{xltabular}{\textwidth}{c P{2.2cm} P{1.7cm} L P{2.4cm} P{3.4cm}}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Ordre} & \textbf{Action} & \textbf{Source} & \textbf{Destination}
+    & \textbf{Port} & \textbf{Description} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  1   & Autoriser         & \texttt{BACKUP01} & \texttt{BACKUP\_SOURCES} (FS01, DC01)
+      & 445                  & F15 -- sauvegarde en « pull » \\
+  \sep
+  2   & Autoriser         & \texttt{BACKUP01} & tout sauf \texttt{PRIVATE\_NETS}
+      & 443                  & F17 -- mises à jour Debian \\
+  \sep
+  3   & Autoriser         & \texttt{BACKUP01} & pfSense (SAUVEGARDE address)
+      & 53                   & F19 -- DNS \\
+  \sep
+  4   & Autoriser         & \texttt{BACKUP01} & \texttt{SIEM01}
+      & \texttt{WAZUH\_AGENT} & F24 -- journaux de BACKUP01 \\
+  \sep
+  --- & Bloquer + journal & tout              & tout
+      & tout                 & Refus par défaut \\
+\end{xltabular}
+}
+
+Les règles sont en place, mais BACKUP01 n'existe pas encore : elles ne
+sont pas testées.
+
+\capture{m3-12-regles-sauvegarde.png}{Règles de l'interface SAUVEGARDE}
+
+
+\paragraph{Interface WAN et flux de pfSense.}
+\begin{itemize}[nosep]
+  \item \textbf{Aucune règle d'autorisation sur le WAN} : tout ce qui
+        arrive de l'« école » est bloqué (X1, X2). Les options « Block
+        private networks » et « Block bogon networks » restent cochées.
+  \item Les flux émis par pfSense lui-même (F20 vers Internet, F26 vers
+        SIEM01) sont autorisés par défaut : ils ne passent pas par les
+        règles des interfaces.
+\end{itemize}
+
+\capture{m3-13-regles-wan.png}{Règles de l'interface WAN}
+
+
+\paragraph{Contrôle de la configuration.}
+Le rôle \texttt{pfsense} vérifie lui-même ce qu'il a posé
+(\texttt{verify.yml}, en lecture seule) :
+\begin{itemize}[nosep]
+  \item chaque zone a son adresse de passerelle ;
+  \item le serveur DHCP et le résolveur DNS tournent ;
+  \item chaque règle active de la matrice est chargée, et ni F21, ni F22,
+        ni les règles « allow all » de la console ne le sont ;
+  \item les quatre zones sortent par le NAT du WAN ;
+  \item les journaux partent vers SIEM01.
+\end{itemize}
+
+Un second contrôle (\texttt{verify\_from\_admin.yml}) se fait depuis
+ADMIN01, donc à travers les règles : l'administration de pfSense (22, 443)
+est ouverte, son DNS est fermé à ADMIN01 (seul OVS y a droit). Second
+lancement du playbook : aucun changement.
+
+
+% ------------------------------------------------------------------
+\subsection{Contrôle des accès d'administration}
+% ------------------------------------------------------------------
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{P{3cm} L l}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Accès} & \textbf{Mesure} & \textbf{Flux} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  Interface web de pfSense
+    & HTTPS uniquement ; joignable seulement depuis ADMIN (F13)
+    & F13, X2 \\
+  \sep
+  SSH de pfSense
+    & Activé, depuis ADMIN uniquement ; clés SSH des seuls postes qui
+      lancent Ansible. Le mot de passe est encore accepté (« Public Key
+      Only » pas coché)
+    & F13 \\
+  \sep
+  Comptes pfSense
+    & Mot de passe par défaut remplacé par un mot de passe aléatoire,
+      conservé hors du dépôt
+    & --- \\
+  \sep
+  SSH d'OVS
+    & Connexion par clé uniquement (\texttt{PasswordAuthentication no},
+      vérifié avec \texttt{sshd -T}) ; une fois le lien temporaire retiré,
+      \texttt{mgmt} est sa seule adresse IP, donc SSH n'est joignable que
+      par le VLAN~10
+    & F14 \\
+  \sep
+  RDP et WinRM des serveurs
+    & Joignables seulement depuis ADMIN (F11), refusés depuis les postes
+      (X3) ; en plus, le pare-feu Windows de chaque serveur ne les ouvre
+      qu'au réseau \texttt{10.50.10.0/24}
+    & F11, X3 \\
+\end{xltabular}
+}
+
+Deux barrières pour l'administration des serveurs Windows : pfSense entre
+les zones, et le pare-feu Windows sur la machine. Une machine de la zone
+SERVEURS compromise ne peut donc pas non plus ouvrir de session RDP sur
+ses voisines (voir les communications latérales).
+
+\capture{m3-14-pfsense-admin-access.png}{Accès d'administration de pfSense}
+\capture{m3-15-pfsense-users.png}{Comptes pfSense}
+
+
+% ------------------------------------------------------------------
+\subsection{Tests autorisé / refusé}
+% ------------------------------------------------------------------
+Commandes utilisées : \texttt{Test-NetConnection <ip> -Port <port>} sous
+Windows, \texttt{nc -zv <ip> <port>} sous Debian, \texttt{Resolve-DnsName}
+pour le DNS.
+
+% Colonnes : Test | Depuis | Vers | Commande | Attendu | Résultat | Flux
+{
+\renewcommand{\arraystretch}{1.3}
+\setlength{\tabcolsep}{3pt}
+\footnotesize
+\begin{longtable}{l P{1.75cm} P{1.75cm} P{3.95cm} P{1.8cm} P{2.35cm} l}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Test} & \textbf{Depuis} & \textbf{Vers} & \textbf{Commande}
+    & \textbf{Attendu} & \textbf{Résultat} & \textbf{Flux} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  T1  & CLIENT01 & DC01
+      & \texttt{Resolve-DnsName dc01.vinoveritas.local}
+      & Réponse   & à faire & F1 \\
+  \sep
+  T2  & CLIENT01 & DC01
+      & \texttt{Test-NetConnection 10.50.20.10 -Port 88}
+      & Ouvert    & à faire & F2 \\
+  \sep
+  T3  & CLIENT01 & FS01
+      & \texttt{Test-NetConnection 10.50.20.20 -Port 445}
+      & Ouvert    & à faire & F7 \\
+  \sep
+  T4  & CLIENT01 & Internet
+      & \texttt{Invoke-WebRequest https://www.debian.org}
+      & Page reçue & à faire & F8 \\
+  \sep
+  T5  & CLIENT01 & DC01
+      & \texttt{Test-NetConnection 10.50.20.10 -Port 3389}
+      & Refusé    & à faire & X3 \\
+  \sep
+  T6  & CLIENT01 & ADMIN01
+      & \texttt{Test-NetConnection 10.50.10.10 -Port 22}
+      & Refusé    & à faire & X4 \\
+  \sep
+  T7  & CLIENT01 & DNS externe
+      & \texttt{Resolve-DnsName debian.org -Server 8.8.8.8}
+      & Échec     & à faire & X5 \\
+  \sep
+  T8  & CLIENT01 & BACKUP01
+      & \texttt{Test-NetConnection 10.50.40.10 -Port 22}
+      & Refusé    & à faire (BACKUP01 pas encore créé) & X7 \\
+  \sep
+  T9  & DC01     & Internet
+      & Essais en HTTP (80) de Windows
+      & Refusé, journalisé
+      & OK : constaté dans les journaux de pfSense & X6 \\
+  \sep
+  T10 & DC01     & Internet
+      & Mises à jour en HTTPS (443)
+      & Ouvert
+      & OK : constaté dans les journaux de pfSense & F10 \\
+  \sep
+  T11 & FS01     & CLIENT01
+      & \texttt{Test-NetConnection 10.50.30.10 -Port 445}
+      & Refusé    & à faire & X8 \\
+  \sep
+  T12 & FS01     & BACKUP01
+      & \texttt{Test-NetConnection 10.50.40.10 -Port 22}
+      & Refusé    & à faire (BACKUP01 pas encore créé) & X7 \\
+  \sep
+  T13 & ADMIN01  & DC01, FS01
+      & \texttt{nc -zv 10.50.20.10 5986} ; les playbooks Windows passent
+        par là
+      & Ouvert
+      & OK : \texttt{dc01.yml}, \texttt{fs01.yml}, \texttt{ad\_users.yml}
+        lancés depuis ADMIN01 & F11 \\
+  \sep
+  T14 & ADMIN01  & pfSense
+      & \texttt{nc -zv 10.50.10.1 443} et \texttt{22}
+      & Ouvert    & OK (\texttt{verify\_\allowbreak from\_\allowbreak admin.yml}) & F13 \\
+  \sep
+  T15 & ADMIN01  & CLIENT01
+      & \texttt{nc -zv 10.50.30.10 5986}, règle F21 désactivée
+      & Refusé    & à faire & F21 \\
+  \sep
+  T16 & ADMIN01  & CLIENT01
+      & même commande, règle F21 activée
+      & Ouvert    & à faire & F21 \\
+  \sep
+  T17 & BACKUP01 & FS01
+      & \texttt{nc -zv 10.50.20.20 445}
+      & Ouvert    & à faire (BACKUP01 pas encore créé) & F15 \\
+  \sep
+  T18 & BACKUP01 & Internet
+      & \texttt{apt update}
+      & Mise à jour OK & à faire (BACKUP01 pas encore créé) & F17 \\
+  \sep
+  T19 & Serveur (réseau \texttt{nat}, côté « école ») & pfSense WAN
+      & \texttt{nmap <IP WAN de pfSense>}
+      & Aucun port ouvert & à faire & X1, X2 \\
+  \sep
+  T20 & ---      & journaux pfSense
+      & Consulter les journaux après T5 à T9
+      & Blocages visibles avec la règle en cause & à faire & --- \\
+  \sep
+  T22 & Poste de l'adminis\-trateur & ADMIN01
+      & \texttt{nc -zv 192.168.206.10 22}, après retrait du lien
+        temporaire
+      & Échec     & à faire & --- \\
+  \sep
+  T23 & ADMIN01  & pfSense
+      & \texttt{dig @10.50.10.1 debian.org}
+      & Refusé (seul OVS a droit au DNS de pfSense)
+      & OK (\texttt{verify\_\allowbreak from\_\allowbreak admin.yml}) & F19 \\
+\end{longtable}
+}
+
+Les tests vers SIEM01 (F23 à F26) sont faits en mission~7. Le script
+\texttt{ansible/\allowbreak scripts/\allowbreak trigger-events.sh} produit aussi des flux refusés
+(SMB, LDAP et MS-SQL depuis ADMIN01 vers DC01 et FS01, balayage de ports)
+pour les retrouver dans les journaux et dans le tableau de bord « Réseau »
+de Wazuh.
+
+\capture{m3-16-test-autorise.png}{Exemple de test autorisé}
+\capture{m3-17-test-refuse.png}{Exemple de test refusé}
+\capture{m3-18-pfsense-logs.png}{Blocage dans les journaux de pfSense}
+\capture{m3-19-nmap-wan.png}{Scan depuis le réseau de l'« école »}
+\capture{m3-20-pfsense-verify.png}{Contrôles automatiques}
+
+
+% ------------------------------------------------------------------
+\subsection{Communications latérales}
+% ------------------------------------------------------------------
+\begin{itemize}[nosep]
+  \item \textbf{Entre zones} : tout passe par pfSense et suit les règles
+        ci-dessus. Les tests T5 à T12 montrent qu'un poste ne joint ni les
+        ports d'administration des serveurs, ni la zone ADMIN, ni les
+        sauvegardes.
+  \item \textbf{À l'intérieur d'une zone}, pfSense ne voit pas le trafic :
+        \begin{itemize}[nosep]
+          \item DC01, FS01 et SIEM01 se joignent librement dans le VLAN~20
+                (les agents Wazuh de DC01 et FS01 joignent SIEM01 sans
+                passer par pfSense) ;
+          \item les postes se joignent entre eux dans le VLAN~30 (un seul
+                poste dans la maquette, donc non testé).
+        \end{itemize}
+  \item \textbf{Compensation} déjà en place : le pare-feu Windows des
+        serveurs n'ouvre RDP et WinRM qu'au réseau ADMIN. Le reste du
+        pare-feu Windows piloté par GPO est traité en mission~6.
+        \textbf{Piste} : filtrage directement dans OVS, ou isolation des
+        postes entre eux.
+\end{itemize}
+
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{l l l P{4.2cm} L l}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Test} & \textbf{Depuis} & \textbf{Vers} & \textbf{Commande}
+    & \textbf{Attendu} & \textbf{Résultat} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  T21 & FS01 & DC01 & \texttt{Test-NetConnection 10.50.20.10 -Port 3389}
+      & Refusé par le pare-feu Windows de DC01 (même VLAN, pfSense ne voit
+        rien)
+      & à faire \\
+  \sep
+  T24 & FS01 & DC01 & \texttt{Test-NetConnection 10.50.20.10 -Port 445}
+      & Ouvert (même VLAN, avant la mission~6)
+      & à faire \\
+\end{xltabular}
+}
+
+
+% ------------------------------------------------------------------
+\subsection{Sorties Internet}
+% ------------------------------------------------------------------
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{l L L}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Zone} & \textbf{Ce qui sort} & \textbf{Ce qui est bloqué} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  POSTES     & Web (80, 443)
+             & DNS externe (X5), tout autre port \\
+  \sep
+  SERVEURS   & HTTPS (443) pour les mises à jour
+             & Tout le reste (X6) \\
+  \sep
+  ADMIN      & HTTPS (443) vers les seuls noms de \texttt{SORTIE\_ADMIN} :
+               dépôts Debian, GitHub, Wazuh
+             & Tout le reste, navigation comprise \\
+  \sep
+  SAUVEGARDE & HTTPS (443) vers les miroirs Debian
+             & Tout le reste \\
+  \sep
+  pfSense    & HTTPS, DNS, NTP (F20)
+             & --- \\
+\end{xltabular}
+}
+
+Conséquence de « 443 seulement » : les sources APT des machines Debian
+doivent être en \texttt{https://}.
+
+Limites :
+\begin{itemize}[nosep]
+  \item le contenu HTTPS n'est pas inspecté. Un poste peut donc envoyer un
+        fichier vers un site externe (R7). Pistes : proxy filtrant (Squid
+        sur pfSense) et alertes sur les volumes sortants dans SIEM01
+        (mission~7) ;
+  \item tant que les liens temporaires existent, ADMIN01, OVS et SIEM01
+        sortent sur Internet par le réseau \texttt{nat}, sans passer par
+        pfSense.
+\end{itemize}
+
+
+% ------------------------------------------------------------------
+\subsection{Écarts et risques résiduels}
+% ------------------------------------------------------------------
+{
+\renewcommand{\arraystretch}{1.3}
+\setlength{\tabcolsep}{4pt}
+\small
+\begin{longtable}{P{4.4cm} P{5cm} P{5.6cm}}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Écart} & \textbf{Conséquence} & \textbf{Correction ou compensation} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  Liens temporaires d'ADMIN01, OVS et SIEM01 encore en place, avec la
+  route par défaut
+    & Leur sortie Internet contourne pfSense
+    & Faire sortir les zones par pfSense, retirer les liens, test T22 \\
+  \sep
+  Flux refusés sans règle explicite
+    & Rien de moins bloqué, mais les journaux citent la règle par défaut au
+      lieu du numéro X
+    & Les tests et le tableau de bord « Réseau » de Wazuh montrent les
+      refus \\
+  \sep
+  Trunk OVS non limité aux VLAN 10 à 40
+    & Une VLAN inattendue venant de pfSense passerait
+    & Ajouter \texttt{trunks=10,20,30,40} au port \texttt{seg-trunk} \\
+  \sep
+  Règle « anti-lockout » gardée
+    & Doublon de F13, sans ouverture supplémentaire (même source, mêmes
+      ports)
+    & La désactiver une fois la construction terminée \\
+  \sep
+  Compte \texttt{admin} sur pfSense, \texttt{root} sur OVS
+    & Pas de traçabilité par personne
+    & Comptes nominatifs, comme sur l'AD (R5) \\
+  \sep
+  SSH de pfSense accepte le mot de passe
+    & Une attaque par mot de passe reste possible depuis la zone ADMIN
+    & Cocher « Public Key Only » (à ajouter au rôle \texttt{pfsense}) ;
+      mot de passe aléatoire en attendant \\
+  \sep
+  Certificat WinRM des serveurs non vérifié par Ansible
+    & Une machine qui usurperait DC01 dans la zone ADMIN ne serait pas
+      détectée
+    & Copier les certificats sur ADMIN01
+      (\texttt{ansible\_winrm\_ca\_trust\_path}) \\
+  \sep
+  Pas d'ICMP vers pfSense (absent de la matrice)
+    & \texttt{ping} de la passerelle échoue, diagnostic moins simple
+    & Accepté : \texttt{nc} sert aux tests \\
+\end{longtable}
+}

@@ -1,0 +1,8 @@
+{
+  "engine": "tectonic",
+  "latexmkPath": "latexmk",
+  "tectonicPath": "/usr/local/bin/tectonic",
+  "compileOnSave": true,
+  "compileDebounceMs": 1000,
+  "openPdfAfterCompile": true
+}

@@ -1,0 +1,144 @@
+\documentclass[11pt,a4paper]{article}
+
+% ------------------------------------------------------------------
+% Mise en page générale
+% ------------------------------------------------------------------
+\usepackage[margin=2.5cm]{geometry}
+\usepackage[parfill]{parskip}
+\usepackage{fontspec}
+\usepackage{polyglossia}
+\setmainlanguage{french}
+% Police : Latin Modern, la police LaTeX par défaut (aucune installation requise)
+
+% Maths
+\usepackage{amsmath,amssymb}
+
+% Tableaux
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{longtable}
+% Tableaux à colonnes flexibles (X) qui peuvent être coupés entre deux pages
+\usepackage{xltabular}
+\usepackage{multirow}
+\usepackage[table]{xcolor}
+
+% Schémas (architecture réseau)
+\usepackage{tikz}
+\usetikzlibrary{positioning, fit, backgrounds, calc}
+
+% Divers
+\usepackage{graphicx}
+% Légende de figure hors flottant (\captionof), pour les captures d'écran
+\usepackage{capt-of}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage[hidelinks]{hyperref}
+
+% En-tête / pied de page
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{IRIS -- Administration serveur Windows}
+\fancyhead[R]{Sécurisation d'une infrastructure Windows}
+\fancyfoot[C]{\thepage}
+
+% Couleurs de la matrice de risques
+\definecolor{risqueFaible}{HTML}{8BC34A}
+\definecolor{risqueMoyen}{HTML}{FFEB3B}
+\definecolor{risqueEleve}{HTML}{FF9800}
+\definecolor{risqueCritique}{HTML}{F44336}
+\definecolor{entete}{HTML}{E0E0E0}
+
+% Colonnes centrées / à gauche de largeur flexible pour tabularx
+\newcolumntype{C}{>{\centering\arraybackslash}X}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+% Colonne de largeur fixe alignée à gauche : P{3cm}
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+% Niveaux de risque : cellule colorée + libellé (utilisés dans les tableaux)
+\newcommand{\faible}{\cellcolor{risqueFaible}Faible}
+\newcommand{\moyen}{\cellcolor{risqueMoyen}Moyen}
+\newcommand{\eleve}{\cellcolor{risqueEleve}Élevé}
+\newcommand{\critique}{\cellcolor{risqueCritique}\textbf{Critique}}
+
+% Matrice des flux : cellule colorée + texte (\autorise{AD + SMB}, \refuse)
+\definecolor{fluxAutorise}{HTML}{C8E6C9}
+\definecolor{fluxLimite}{HTML}{FFF59D}
+\definecolor{fluxRefuse}{HTML}{FFCDD2}
+\newcommand{\autorise}[1]{\cellcolor{fluxAutorise}#1}
+\newcommand{\limite}[1]{\cellcolor{fluxLimite}#1}
+\newcommand{\refuse}{\cellcolor{fluxRefuse}Refusé}
+
+% Trait fin gris entre deux lignes du corps d'un tableau (à placer après \\)
+\newcommand{\sep}{%
+  \arrayrulecolor{gray!45}\specialrule{0.3pt}{0pt}{0pt}\arrayrulecolor{black}}
+
+% Puce pour les listes courtes à l'intérieur d'une cellule de tableau
+\newcommand{\puce}{\textbullet~}
+
+% Chemin de partage réseau : \partage{RH} donne \\FS01\RH
+\newcommand{\partage}[1]{\texttt{\textbackslash\textbackslash FS01\textbackslash #1}}
+
+% Évite les lignes qui débordent quand un mot ne se coupe pas bien
+\setlength{\emergencystretch}{1em}
+
+% Marqueur de contenu à rédiger
+\newcommand{\todo}[1]{\textcolor{red}{\textit{[À compléter : #1]}}}
+
+% Capture d'écran : \capture{fichier.png}{Légende}
+% Affiche latex/captures/fichier.png s'il existe, sinon un cadre « à compléter ».
+% Non flottante : la capture reste à l'endroit où elle est citée.
+\newcommand{\capture}[2]{%
+  \par\medskip
+  % \parfillskip à zéro : sinon parskip[parfill] ajoute 30pt à cette ligne pleine
+  \begingroup\parfillskip=0pt\noindent
+  \begin{minipage}{\textwidth}
+    \centering
+    \IfFileExists{captures/#1}%
+      {\includegraphics[width=\textwidth]{captures/#1}}%
+      {\fbox{\parbox[c][2cm][c]{0.9\textwidth}{\centering
+        \todo{capture : #2}\\[2pt]\footnotesize\texttt{captures/#1}}}}%
+    \captionof{figure}{#2}\label{fig:#1}
+  \end{minipage}\par\endgroup\medskip}
+
+\begin{document}
+
+% ------------------------------------------------------------------
+% Page de titre
+% ------------------------------------------------------------------
+\hypersetup{pageanchor=false}
+\begin{titlepage}
+  \centering
+  {\Large\bfseries IRIS -- École supérieure d'informatique\par}
+  \vspace{1cm}
+  {\large Module : Administration serveur Windows\par}
+  \vspace{3cm}
+  {\Huge\bfseries Sécurisation d'une infrastructure Windows\par}
+  \vspace{0.5cm}
+  {\Large TP fil rouge -- Mise en situation professionnelle\par}
+  \vfill
+  \begin{tabular}{rl}
+    \textbf{Étudiant :} & {Maxime Deveaux} \\
+    \textbf{Formateur :}   & Cogoulane Bala \\
+    \textbf{Date :}        & \today \\
+  \end{tabular}
+\end{titlepage}
+\hypersetup{pageanchor=true}
+
+\tableofcontents
+\newpage
+
+\input{sections/contexte}
+\input{sections/mission1}
+\input{sections/mission2}
+\input{sections/mission3}
+\input{sections/mission4}
+\input{sections/mission5}
+\input{sections/mission6}
+\input{sections/mission7}
+\input{sections/mission8}
+
+\appendix
+\input{sections/annexes}
+
+\end{document}

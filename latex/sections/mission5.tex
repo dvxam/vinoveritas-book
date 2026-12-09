@@ -1,0 +1,344 @@
+% ==================================================================
+% Mission 5 -- Serveur de fichiers
+% Source : drafts/Mission 5 - Brouillon.md
+%
+% Questions encore ouvertes (à trancher avant le rendu) :
+%   - valider la matrice des droits
+%   - sous-dossier Comptabilite\Fournisseurs (R12)
+%   - BitLocker sur FS01 : TPM virtuelle (à ajouter au module windows_vm)
+%     ou protecteur par mot de passe ?
+%
+% Captures à faire (pas encore d'emplacement dans le brouillon) :
+%   - partages dans la console « Gestion de l'ordinateur » de FS01
+%   - onglet Sécurité d'un partage (NTFS) et permissions de partage
+%   - appartenances d'un groupe DL_ dans « Utilisateurs et ordinateurs AD »
+%   - exécution de file_shares.yml (ok / changed) et de sa vérification
+% ==================================================================
+\section{Mission 5 -- Serveur de fichiers}
+
+
+% ------------------------------------------------------------------
+\subsection{Démarche}
+% ------------------------------------------------------------------
+L'audit a trouvé un NAS lisible par tous (R4). Cette mission le remplace
+par FS01 :
+\begin{enumerate}[nosep]
+  \item un partage par service, sur un disque dédié (\texttt{D:}) ;
+  \item des groupes d'accès selon la méthode AGDLP ;
+  \item une matrice des droits appliquée deux fois : sur le partage et en
+        NTFS ;
+  \item le chiffrement des échanges (SMB~3) et des données au repos
+        (BitLocker) ;
+  \item l'audit des accès aux fichiers sensibles ;
+  \item les clichés instantanés, la sauvegarde et un test de restauration.
+\end{enumerate}
+
+
+% ------------------------------------------------------------------
+\subsection{Arborescence}
+% ------------------------------------------------------------------
+Tous les partages sont sur le disque de données \texttt{D:} de FS01,
+séparé du disque système : une saturation des partages n'arrête pas
+Windows, et le disque peut être chiffré et sauvegardé à part.
+
+Ce disque de 40~Gio est un second disque de la VM
+(\texttt{2-lab/fs01.tf}). Le rôle \texttt{fs01} l'initialise en GPT et le
+formate en NTFS (nom « Data ») ; il déplace d'abord les lecteurs de CD de
+l'installation en \texttt{Y:} et \texttt{Z:}, pour que le disque de
+données prenne bien la lettre \texttt{D:}.
+
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{l l L l}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Partage} & \textbf{Dossier} & \textbf{Données (mission~1)}
+    & \textbf{Service propriétaire} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  \partage{Direction}    & \texttt{D:\textbackslash Partages\textbackslash Direction}
+                         & D3 -- stratégie, contrats, marges     & Direction \\
+  \sep
+  \partage{RH}           & \texttt{D:\textbackslash Partages\textbackslash RH}
+                         & D1 -- dossiers du personnel, salaires & RH \\
+  \sep
+  \partage{Comptabilite} & \texttt{D:\textbackslash Partages\textbackslash Comptabilite}
+                         & D2 -- factures, paie, RIB fournisseurs & Comptabilité \\
+  \sep
+  \partage{Informatique} & \texttt{D:\textbackslash Partages\textbackslash Informatique}
+                         & Documentation technique               & Informatique \\
+  \sep
+  \partage{Commercial}   & \texttt{D:\textbackslash Partages\textbackslash Commercial}
+                         & D4 -- fichier clients, tarifs         & Commercial \\
+  \sep
+  \partage{Logistique}   & \texttt{D:\textbackslash Partages\textbackslash Logistique}
+                         & D5 -- commandes, stocks, livraisons   & Logistique \\
+  \sep
+  \partage{Commun}       & \texttt{D:\textbackslash Partages\textbackslash Commun}
+                         & D7 -- documents communs               & Tous \\
+\end{xltabular}
+}
+
+\texttt{D:\textbackslash Partages} n'est pas partagé : seuls les
+administrateurs et le système y ont accès. L'héritage depuis la racine de
+\texttt{D:} est coupé, pour que les droits par défaut de Windows
+(« Utilisateurs » en lecture) ne descendent pas dans les partages.
+
+
+% ------------------------------------------------------------------
+\subsection{Groupes d'accès (AGDLP)}
+% ------------------------------------------------------------------
+Les droits ne sont jamais donnés à un compte, mais à des groupes, en deux
+étages :
+\begin{itemize}[nosep]
+  \item \textbf{groupe global par service} (\texttt{GG\_}) : il regroupe
+        les comptes du service. Il dit \emph{qui est qui} ;
+  \item \textbf{groupe local de domaine par partage et par niveau}
+        (\texttt{DL\_}) : il reçoit les droits sur un partage, en
+        lecture-écriture (\texttt{\_RW}) ou en lecture seule
+        (\texttt{\_RO}). Il dit \emph{qui a droit à quoi}.
+\end{itemize}
+
+Les groupes globaux sont membres des groupes locaux de domaine, qui
+reçoivent les droits (Accounts $\rightarrow$ Global $\rightarrow$ Domain
+Local $\rightarrow$ Permissions).
+
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{L L}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Groupes globaux} & \textbf{Groupes locaux de domaine} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  \texttt{GG\_Direction}, \texttt{GG\_RH}, \texttt{GG\_Comptabilite},
+  \texttt{GG\_Informatique}, \texttt{GG\_Commercial},
+  \texttt{GG\_Logistique}
+    & \texttt{DL\_<Partage>\_RW} pour chaque partage ;
+      \texttt{DL\_<Partage>\_RO} quand un autre service a besoin de
+      lire \\
+\end{xltabular}
+}
+
+Intérêt : un nouvel arrivant est ajouté à un seul groupe (celui de son
+service) et reçoit tous ses droits. Donner à la Direction la lecture de la
+Comptabilité se fait en ajoutant \texttt{GG\_Direction} à
+\texttt{DL\_Comptabilite\_RO}, sans toucher aux droits NTFS. La matrice se
+lit directement dans les appartenances des groupes \texttt{DL\_}.
+
+Les groupes sont rangés dans l'unité d'organisation \texttt{Groupes} du
+domaine. Les comptes, eux, sont dans une sous-OU par service
+(\texttt{Utilisateurs > Comptabilite}\ldots) et chacun est membre du
+\texttt{GG\_} de son service : voir la mission~4. Les OU ne donnent aucun
+droit sur les fichiers ; seuls les groupes en donnent.
+
+Les appartenances sont posées en remplaçant la liste entière
+(\texttt{members.set}) : la matrice est la seule source. Un service retiré
+de la matrice perd son accès au prochain passage, et un ajout à la main
+est défait.
+
+{\footnotesize
+\begin{verbatim}
+- name: One read-write group per share
+  microsoft.ad.group:
+    name: "DL_{{ item.name }}_RW"
+    scope: domainlocal
+    path: "OU=Groupes,DC=vinoveritas,DC=local"
+    members:
+      set: "{{ item.rw | map('regex_replace', '^', 'GG_') | list }}"
+  loop: "{{ shares }}"
+\end{verbatim}
+}
+
+
+% ------------------------------------------------------------------
+\subsection{Matrice des droits}
+% ------------------------------------------------------------------
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{l P{2.6cm} P{2.6cm} L}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Partage} & \textbf{Lecture-écriture (\texttt{DL\_*\_RW})}
+    & \textbf{Lecture seule (\texttt{DL\_*\_RO})} & \textbf{Justification} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  Direction    & Direction         & ---
+               & D3 confidentiel (stratégie, marges) \\
+  \sep
+  RH           & RH                & ---
+               & D1 : données de santé (RGPD), personne d'autre, Direction
+                 comprise \\
+  \sep
+  Comptabilite & Comptabilité      & Direction
+               & La direction suit les comptes sans pouvoir modifier un RIB
+                 (R12) \\
+  \sep
+  Informatique & Informatique      & ---
+               & Documentation interne du service \\
+  \sep
+  Commercial   & Commercial        & Direction
+               & Fichier clients et tarifs (R7) : lecture seule pour la
+                 direction \\
+  \sep
+  Logistique   & Logistique        & Commercial, Direction
+               & Les commerciaux consultent stocks et livraisons pour leurs
+                 clients \\
+  \sep
+  Commun       & Tous les services & ---
+               & Documents partagés (D7) \\
+\end{xltabular}
+}
+
+\begin{itemize}[nosep]
+  \item Les administrateurs du domaine et le système (\texttt{SYSTEM}) ont
+        le contrôle total partout, pour l'administration et la sauvegarde.
+        Les membres du service Informatique n'ont \textbf{pas} accès aux
+        autres partages avec leur compte de travail : l'administration se
+        fait avec un compte admin dédié (mesure 7, R5).
+  \item « Lecture-écriture » correspond au droit NTFS \textbf{Modifier}
+        (pas Contrôle total : un utilisateur ne peut pas changer les droits
+        ni prendre possession). « Lecture seule » correspond à
+        \textbf{Lecture et exécution}.
+\end{itemize}
+
+La matrice est écrite une seule fois, sous forme de données, et lue par
+les deux rôles (groupes sur DC01, partages sur FS01) :
+
+{\footnotesize
+\begin{verbatim}
+shares:
+  - { name: RH, data: "D1, dossiers du personnel, salaires", rw: [RH] }
+  - { name: Comptabilite, data: "D2, factures, paie, RIB fournisseurs",
+      rw: [Comptabilite], ro: [Direction] }
+  - { name: Logistique, data: "D5, commandes, stocks, livraisons",
+      rw: [Logistique], ro: [Commercial, Direction] }
+\end{verbatim}
+}
+
+
+% ------------------------------------------------------------------
+\subsection{Permissions de partage et NTFS}
+% ------------------------------------------------------------------
+Les droits sont posés à deux niveaux, et Windows applique le plus
+restrictif des deux :
+
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{l L}
+  \toprule
+  \rowcolor{entete}
+  \textbf{Niveau} & \textbf{Contenu} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  Partage (SMB) & \texttt{DL\_*\_RW} : Modifier ; \texttt{DL\_*\_RO} :
+                  Lecture ; Administrateurs : Contrôle total. Ni « Tout le
+                  monde » ni « Utilisateurs authentifiés » (toute autre
+                  entrée est retirée) \\
+  \sep
+  NTFS          & Mêmes groupes, héritage depuis
+                  \texttt{D:\textbackslash Partages} (administrateurs et
+                  système seulement) \\
+\end{xltabular}
+}
+
+Les droits de partage reprennent la matrice plutôt que de laisser « Tout
+le monde » en contrôle total : une erreur dans les droits NTFS d'un
+sous-dossier ne suffit pas à ouvrir le partage à un autre service.
+
+\textbf{Énumération basée sur l'accès (ABE)} activée sur chaque partage :
+un utilisateur ne voit que les dossiers et fichiers qu'il peut ouvrir. Un
+commercial qui parcourt \texttt{\textbackslash\textbackslash FS01} ne voit
+même pas le partage RH.
+
+
+% ------------------------------------------------------------------
+\subsection{Chiffrement en transit (SMB 3)}
+% ------------------------------------------------------------------
+\begin{itemize}[nosep]
+  \item \textbf{Chiffrement SMB activé sur chaque partage}
+        (\texttt{EncryptData}) : les fichiers circulent chiffrés (AES)
+        entre les postes et FS01, même si le flux F7 passe par pfSense et
+        OVS. Un client qui ne sait pas chiffrer est refusé
+        (\texttt{RejectUnencryptedAccess}).
+  \item \textbf{SMB~1 désactivé} : vieux protocole sans chiffrement,
+        exploité par WannaCry (R1). Il l'est déjà par défaut sur Windows
+        Server 2022 (constaté sur FS01) ; le rôle le force quand même, au
+        cas où il serait réactivé.
+\end{itemize}
+
+
+% ------------------------------------------------------------------
+\subsection{Traçabilité}
+% ------------------------------------------------------------------
+\todo{audit des accès aux fichiers : stratégie d'audit par GPO, SACL sur
+RH, Comptabilite et Commercial, collecte par l'agent Wazuh de FS01}
+
+
+% ------------------------------------------------------------------
+\subsection{Chiffrement au repos (BitLocker)}
+% ------------------------------------------------------------------
+\todo{BitLocker sur D: et C:, avec ou sans TPM virtuelle ; clé de
+récupération dans l'AD}
+
+
+% ------------------------------------------------------------------
+\subsection{Disponibilité et restauration}
+% ------------------------------------------------------------------
+\todo{clichés instantanés, quotas et filtrage FSRM, sauvegarde par
+BACKUP01 et test de restauration}
+
+
+% ------------------------------------------------------------------
+\subsection{Tests}
+% ------------------------------------------------------------------
+{
+\renewcommand{\arraystretch}{1.3}
+\small
+\begin{xltabular}{\textwidth}{c L P{2.8cm} P{3.4cm}}
+  \toprule
+  \rowcolor{entete}
+  \textbf{\#} & \textbf{Test} & \textbf{Résultat attendu}
+    & \textbf{Résultat} \\
+  \midrule
+  \endhead
+  \bottomrule
+  \endfoot
+  T1 & \texttt{verify.yml} des rôles \texttt{ad\_groups} et
+       \texttt{file\_shares} : membres de chaque \texttt{DL\_}, partages,
+       droits de partage exacts, NTFS sans Everyone / Users /
+       Authenticated Users / Domain Users, chiffrement, ABE, SMB~1
+     & Tout en \texttt{ok}
+     & Partages, chiffrement, ABE et droits constatés sur FS01 ; capture
+       du contrôle à faire \\
+  \sep
+  T2 & Relance de \texttt{file\_shares.yml}
+     & Aucun changement (\texttt{changed=0})  & à faire \\
+  \sep
+  T3 & \texttt{camille.petit} (Commercial) : ouvrir
+       \partage{Commercial}, créer un fichier
+     & Autorisé                               & à faire \\
+  \sep
+  T4 & Même compte : ouvrir \partage{RH}
+     & Refusé, et partage invisible (ABE)     & à faire \\
+  \sep
+  T5 & \texttt{helene.garnier} (Direction) : modifier un fichier de
+       \partage{Comptabilite}
+     & Refusé (lecture seule)                 & à faire \\
+  \sep
+  T6 & Copie de fichier capturée sur le réseau
+     & Contenu chiffré (SMB~3)                & à faire \\
+\end{xltabular}
+}
